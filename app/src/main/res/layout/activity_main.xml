@@ -1,0 +1,496 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/black">
+
+    <!-- HOME: clock on top, favourites in the lower half (one-hand reach). -->
+    <LinearLayout
+        android:id="@+id/home"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:gravity="center_vertical|start"
+        android:orientation="vertical"
+        android:paddingHorizontal="28dp"
+        android:paddingVertical="32dp"
+        android:longClickable="true">
+
+        <!-- CLOCK: three styles, only one visible (set in MainActivity.applyStyle). -->
+        <LinearLayout
+            android:id="@+id/clockBox"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:clickable="true"
+            android:defaultFocusHighlightEnabled="false"
+            android:focusable="false"
+            android:orientation="vertical">
+
+            <!-- Stacked: big hour, minutes underneath in grey. -->
+            <TextClock
+                android:id="@+id/clockHour"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:format12Hour="hh"
+                android:format24Hour="HH"
+                android:includeFontPadding="false"
+                android:letterSpacing="-0.02"
+                android:textColor="@color/text"
+                android:textSize="112sp" />
+
+            <TextClock
+                android:id="@+id/clockMin"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="-18dp"
+                android:format12Hour="mm"
+                android:format24Hour="mm"
+                android:includeFontPadding="false"
+                android:letterSpacing="-0.02"
+                android:textColor="@color/clock_min"
+                android:textSize="112sp" />
+
+            <!-- Classic: single line. -->
+            <TextClock
+                android:id="@+id/clockClassic"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:format12Hour="h:mm"
+                android:format24Hour="HH:mm"
+                android:includeFontPadding="false"
+                android:textColor="@color/text"
+                android:textSize="84sp"
+                android:visibility="gone" />
+
+            <!-- Words: "nine" / "forty-one". Updated once a minute while home is visible. -->
+            <TextView
+                android:id="@+id/clockWords"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:includeFontPadding="false"
+                android:lineSpacingMultiplier="0.95"
+                android:textColor="@color/text"
+                android:textSize="52sp"
+                android:visibility="gone" />
+
+            <!-- Modern (One UI) / Weather & Clock: card with time + date left, weather right. -->
+            <LinearLayout
+                android:id="@+id/card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/card_modern"
+                android:orientation="vertical"
+                android:paddingHorizontal="24dp"
+                android:paddingTop="22dp"
+                android:paddingBottom="18dp"
+                android:visibility="gone">
+
+              <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextClock
+                        android:id="@+id/cardTime"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:format12Hour="h:mm"
+                        android:format24Hour="HH:mm"
+                        android:includeFontPadding="false"
+                        android:textColor="@color/text"
+                        android:textSize="58sp" />
+
+                    <TextClock
+                        android:id="@+id/cardDate"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:format12Hour="EEE, MMM d"
+                        android:format24Hour="EEE, MMM d"
+                        android:textColor="@color/card_sub"
+                        android:textSize="16sp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/cardWeather"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_horizontal"
+                    android:minWidth="96dp"
+                    android:orientation="vertical">
+
+                    <com.prakhar.calmlauncher.WeatherIconView
+                        android:id="@+id/cardIcon"
+                        android:layout_width="44dp"
+                        android:layout_height="44dp" />
+
+                    <TextView
+                        android:id="@+id/cardTemp"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="--°"
+                        android:textColor="@color/text"
+                        android:textSize="28sp" />
+
+                    <TextView
+                        android:id="@+id/cardCity"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:ellipsize="end"
+                        android:maxWidth="120dp"
+                        android:singleLine="true"
+                        android:text="Set city"
+                        android:textColor="@color/card_sub"
+                        android:textSize="13sp" />
+                </LinearLayout>
+              </LinearLayout>
+
+                <!-- Status row inside the card: battery + screen time. -->
+                <View
+                    android:id="@+id/cardDivider"
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginTop="18dp"
+                    android:background="@color/card_divider" />
+
+                <LinearLayout
+                    android:id="@+id/cardStats"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <LinearLayout
+                        android:id="@+id/cardBatteryGroup"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <com.prakhar.calmlauncher.BatteryIconView
+                            android:id="@+id/cardBatteryIcon"
+                            android:layout_width="24dp"
+                            android:layout_height="12dp" />
+
+                        <TextView
+                            android:id="@+id/cardBattery"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="8dp"
+                            android:textColor="@color/text"
+                            android:textSize="14sp" />
+                    </LinearLayout>
+
+                    <View
+                        android:id="@+id/cardStatsSep"
+                        android:layout_width="1dp"
+                        android:layout_height="14dp"
+                        android:layout_marginHorizontal="16dp"
+                        android:background="@color/card_divider" />
+
+                    <LinearLayout
+                        android:id="@+id/cardScreenGroup"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <ImageView
+                            android:layout_width="15dp"
+                            android:layout_height="15dp"
+                            android:importantForAccessibility="no"
+                            android:src="@drawable/ic_screen_time" />
+
+                        <TextView
+                            android:id="@+id/cardScreen"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="8dp"
+                            android:textColor="@color/text"
+                            android:textSize="14sp" />
+
+                    </LinearLayout>
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Flip: two tiles with a hairline split. -->
+            <LinearLayout
+                android:id="@+id/flipBox"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:visibility="gone">
+
+                <FrameLayout
+                    android:id="@+id/flipTileH"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/flip_tile"
+                    android:foreground="@drawable/flip_split">
+
+                    <TextClock
+                        android:id="@+id/flipHour"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:format12Hour="hh"
+                        android:format24Hour="HH"
+                        android:includeFontPadding="false"
+                        android:paddingHorizontal="18dp"
+                        android:paddingVertical="14dp"
+                        android:textColor="@color/text"
+                        android:textSize="84sp" />
+
+                </FrameLayout>
+
+                <FrameLayout
+                    android:id="@+id/flipTileM"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="12dp"
+                    android:background="@drawable/flip_tile"
+                    android:foreground="@drawable/flip_split">
+
+                    <TextClock
+                        android:id="@+id/flipMin"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:format12Hour="mm"
+                        android:format24Hour="mm"
+                        android:includeFontPadding="false"
+                        android:paddingHorizontal="18dp"
+                        android:paddingVertical="14dp"
+                        android:textColor="@color/text"
+                        android:textSize="84sp" />
+
+                </FrameLayout>
+            </LinearLayout>
+
+            <!-- Minimal: big faded hour, bold minutes overlapping it. -->
+            <FrameLayout
+                android:id="@+id/minimalBox"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:visibility="gone">
+
+                <TextClock
+                    android:id="@+id/minimalHour"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:format12Hour="hh"
+                    android:format24Hour="HH"
+                    android:includeFontPadding="false"
+                    android:textColor="@color/minimal_hour"
+                    android:textSize="150sp" />
+
+                <TextClock
+                    android:id="@+id/minimalMin"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:format12Hour="mm"
+                    android:format24Hour="mm"
+                    android:includeFontPadding="false"
+                    android:textColor="@color/text"
+                    android:textSize="104sp" />
+            </FrameLayout>
+
+            <!-- Circle: battery ring with time, date and battery inside. -->
+            <FrameLayout
+                android:id="@+id/circleBox"
+                android:layout_width="230dp"
+                android:layout_height="230dp"
+                android:visibility="gone">
+
+                <com.prakhar.calmlauncher.RingView
+                    android:id="@+id/ring"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:gravity="center_horizontal"
+                    android:orientation="vertical">
+
+                    <TextClock
+                        android:id="@+id/circleTime"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:format12Hour="h:mm"
+                        android:format24Hour="HH:mm"
+                        android:includeFontPadding="false"
+                        android:textColor="@color/text"
+                        android:textSize="50sp" />
+
+                    <TextClock
+                        android:id="@+id/circleDate"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:format12Hour="EEE, MMM d"
+                        android:format24Hour="EEE, MMM d"
+                        android:textColor="@color/card_sub"
+                        android:textSize="15sp" />
+
+                    <TextView
+                        android:id="@+id/circleBattery"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:textColor="@color/card_sub"
+                        android:textSize="14sp" />
+                </LinearLayout>
+            </FrameLayout>
+        </LinearLayout>
+
+        <!-- Short accent line under the clock. -->
+        <View
+            android:id="@+id/accent"
+            android:layout_width="36dp"
+            android:layout_height="2dp"
+            android:layout_marginTop="20dp"
+            android:layout_marginBottom="16dp"
+            android:background="@color/accent" />
+
+        <TextClock
+            android:id="@+id/date"
+            android:defaultFocusHighlightEnabled="false"
+            android:focusable="false"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:format12Hour="EEEE  ·  d MMM"
+            android:format24Hour="EEEE  ·  d MMM"
+            android:letterSpacing="0.16"
+            android:textAllCaps="true"
+            android:textColor="@color/muted"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/info"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:letterSpacing="0.06"
+            android:textColor="@color/faint_text"
+            android:textSize="13sp"
+            android:visibility="gone" />
+
+        <LinearLayout
+            android:id="@+id/widgets"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="vertical"
+            android:visibility="gone" />
+
+        <!-- Fixed gap instead of a flexible spacer: the whole block sits left, centred vertically. -->
+        <View
+            android:id="@+id/gap"
+            android:layout_width="match_parent"
+            android:layout_height="40dp" />
+
+        <LinearLayout
+            android:id="@+id/favs"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical" />
+
+        <TextView
+            android:id="@+id/hint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="Swipe up for apps · long-press an app to add it here"
+            android:textColor="@color/faint"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+    <!-- Bottom corner buttons: each one is user-configurable (Phone, Quick settings, Flashlight, DND, Finder…). -->
+    <ImageButton
+        android:id="@+id/btnLeft"
+        android:layout_width="52dp"
+        android:layout_height="52dp"
+        android:layout_gravity="bottom|start"
+        android:layout_marginStart="28dp"
+        android:layout_marginBottom="22dp"
+        android:background="@drawable/corner_btn"
+        android:padding="15dp"
+        android:scaleType="fitCenter" />
+
+    <ImageButton
+        android:id="@+id/btnRight"
+        android:layout_width="52dp"
+        android:layout_height="52dp"
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="28dp"
+        android:layout_marginBottom="22dp"
+        android:background="@drawable/corner_btn"
+        android:padding="15dp"
+        android:scaleType="fitCenter" />
+
+    <!-- APP LIST: A–Z list with fast scroller, search box at the bottom next to the keyboard. -->
+    <LinearLayout
+        android:id="@+id/drawer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@android:color/black"
+        android:orientation="vertical"
+        android:paddingHorizontal="20dp"
+        android:visibility="gone">
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1">
+
+            <ListView
+                android:id="@+id/list"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:divider="@null"
+                android:paddingEnd="28dp"
+                android:clipToPadding="false"
+                android:scrollbars="none"
+                android:overScrollMode="never" />
+
+            <!-- A–Z index: tap or drag a letter to jump (iOS-contacts style). -->
+            <com.prakhar.calmlauncher.AlphabetBar
+                android:id="@+id/alphabet"
+                android:layout_width="200dp"
+                android:layout_height="match_parent"
+                android:layout_gravity="end"
+                android:layout_marginVertical="8dp" />
+        </FrameLayout>
+
+        <EditText
+            android:id="@+id/search"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:layout_marginBottom="12dp"
+            android:background="@drawable/search_bg"
+            android:drawableStart="@drawable/ic_search_field"
+            android:drawablePadding="12dp"
+            android:hint="Search apps, contacts, settings…"
+            android:imeOptions="actionGo|flagNoExtractUi"
+            android:importantForAutofill="no"
+            android:inputType="text|textNoSuggestions"
+            android:minHeight="56dp"
+            android:paddingStart="18dp"
+            android:paddingEnd="18dp"
+            android:singleLine="true"
+            android:textColor="@color/text"
+            android:textColorHint="@color/card_sub"
+            android:textCursorDrawable="@null"
+            android:textSize="18sp" />
+    </LinearLayout>
+</FrameLayout>

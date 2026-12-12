@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Small line clock (stopwatch-style) for the screen-time stat. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="15dp" android:height="15dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#00000000" android:strokeColor="#9A9AA3" android:strokeWidth="2"
+        android:pathData="M12,4.5a8.5,8.5 0 1,0 0.01,0z" />
+    <path android:fillColor="#00000000" android:strokeColor="#9A9AA3" android:strokeWidth="2"
+        android:strokeLineCap="round" android:pathData="M12,8.5v4.5l3,2" />
+</vector>

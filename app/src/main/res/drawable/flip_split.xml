@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The flip-card hairline, drawn as a foreground so it never affects the tile's size. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:gravity="center_vertical|fill_horizontal" android:height="2dp">
+        <shape android:shape="rectangle"><solid android:color="#000000" /></shape>
+    </item>
+</layer-list>

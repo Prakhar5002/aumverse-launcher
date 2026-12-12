@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="text">#E6E6E6</color>
+    <color name="muted">#7A7A7A</color>
+    <color name="faint">#3A3A3A</color>
+    <color name="faint_text">#5E5E5E</color>
+    <color name="clock_min">#6B6B6B</color>
+    <color name="accent">#C9A86A</color>
+    <color name="card_sub">#9A9AA3</color>
+    <color name="minimal_hour">#2E2E33</color>
+    <color name="ring_a">#7C83FD</color>
+    <color name="ring_b">#B388FF</color>
+    <color name="card_divider">#24242E</color>
+</resources>

@@ -4,6 +4,8 @@
 
     <!-- Swipe down on home → open the notification shade. Normal permission, no prompt. -->
     <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
+    <!-- Fingerprint / face / screen lock before setting or changing the hidden-apps PIN (normal permission). -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- "Uninstall" from the app menu. -->
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
     <!-- Optional features, each off until turned on in settings: -->
@@ -15,7 +17,13 @@
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:ignore="ProtectedPermissions" />
     <!-- Only for the two weather clock styles: one small request per hour, only while home is visible. -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- No background services, receivers or wake locks: nothing runs while home is off screen. -->
+    <!-- Set a photo as the phone wallpaper (normal permission, granted at install). -->
+    <uses-permission android:name="android.permission.SET_WALLPAPER" />
+    <!-- Focus mode status pills: is Wi-Fi / mobile data in use (normal permission). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Pomodoro end buzz in Focus mode -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- No background services or wake locks. One receiver: the Pomodoro end alarm (only while a timer runs). -->
 
     <queries>
         <intent>
@@ -54,6 +62,17 @@
             </intent-filter>
         </activity>
 
+        <!-- Focus mode: landscape clock + calendar that stays on (StandBy-style). -->
+        <activity
+            android:name=".FocusActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:taskAffinity=""
+            android:theme="@style/Calm" />
+
         <!-- Double-tap to lock. Idle until asked; reads no screen content. -->
         <service
             android:name=".LockService"
@@ -79,5 +98,7 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+        <!-- Pomodoro end alert while Focus isn't on screen -->
+        <receiver android:name=".PomodoroAlarm" android:exported="false" />
     </application>
 </manifest>

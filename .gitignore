@@ -8,3 +8,4 @@ app/release/
 .superpowers/
 *.jks
 *.keystore
+.DS_Store

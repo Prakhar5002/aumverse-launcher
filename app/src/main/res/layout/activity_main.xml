@@ -384,6 +384,15 @@
             android:textSize="13sp"
             android:visibility="gone" />
 
+        <!-- Battery / screen time as readable chips (work on any wallpaper). -->
+        <LinearLayout
+            android:id="@+id/infoChips"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:orientation="horizontal"
+            android:visibility="gone" />
+
         <LinearLayout
             android:id="@+id/widgets"
             android:layout_width="match_parent"
@@ -413,6 +422,22 @@
             android:textColor="@color/faint"
             android:textSize="13sp" />
     </LinearLayout>
+
+    <!-- Minimal home A–Z bar (Niagara-style): drag a letter to see that letter's apps on home. -->
+    <com.prakhar.calmlauncher.AlphabetBar
+        android:id="@+id/homeAlpha"
+        android:layout_width="200dp"
+        android:layout_height="match_parent"
+        android:layout_gravity="end"
+        android:layout_marginTop="150dp"
+        android:layout_marginEnd="20dp"
+        android:layout_marginBottom="120dp" />
+
+    <!-- Host for non-Minimal home UIs (e.g. iOS). Minimal's own views are the siblings above/below. -->
+    <FrameLayout
+        android:id="@+id/uiContainer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
 
     <!-- Bottom corner buttons: each one is user-configurable (Phone, Quick settings, Flashlight, DND, Finder…). -->
     <ImageButton
@@ -444,53 +469,76 @@
         android:layout_height="match_parent"
         android:background="@android:color/black"
         android:orientation="vertical"
+        android:animateLayoutChanges="true"
+        android:focusable="true"
+        android:focusableInTouchMode="true"
         android:paddingHorizontal="20dp"
         android:visibility="gone">
+
+        <!-- Header: search on the top, transparent so the wallpaper runs through; the list dissolves into it. -->
+        <EditText
+            android:id="@+id/search"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="12dp"
+            android:layout_marginBottom="4dp"
+            android:background="@drawable/search_bg_header"
+            android:drawableStart="@drawable/ic_search_field"
+            android:drawablePadding="10dp"
+            android:hint="@string/search_hint"
+            android:imeOptions="actionGo|flagNoExtractUi"
+            android:importantForAutofill="no"
+            android:inputType="text|textNoSuggestions"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp"
+            android:singleLine="true"
+            android:textColor="@color/text"
+            android:textColorHint="@color/card_sub"
+            android:textCursorDrawable="@null"
+            android:textSize="17sp" />
 
         <FrameLayout
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_weight="1">
 
+            <!-- Rows fade out as they scroll up into the header (fading edge), no hard cut-off. -->
             <ListView
                 android:id="@+id/list"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:divider="@null"
-                android:paddingEnd="28dp"
                 android:clipToPadding="false"
+                android:fadingEdgeLength="44dp"
+                android:paddingBottom="84dp"
+                android:paddingEnd="28dp"
+                android:requiresFadingEdge="vertical"
                 android:scrollbars="none"
                 android:overScrollMode="never" />
 
-            <!-- A–Z index: tap or drag a letter to jump (iOS-contacts style). -->
+            <!-- A–Z index (compact, bottom-anchored above the search button, Niagara-style): drag a letter to jump. -->
             <com.prakhar.calmlauncher.AlphabetBar
                 android:id="@+id/alphabet"
                 android:layout_width="200dp"
                 android:layout_height="match_parent"
                 android:layout_gravity="end"
-                android:layout_marginVertical="8dp" />
-        </FrameLayout>
+                android:layout_marginTop="8dp"
+                android:layout_marginBottom="84dp" />
 
-        <EditText
-            android:id="@+id/search"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:layout_marginBottom="12dp"
-            android:background="@drawable/search_bg"
-            android:drawableStart="@drawable/ic_search_field"
-            android:drawablePadding="12dp"
-            android:hint="Search apps, contacts, settings…"
-            android:imeOptions="actionGo|flagNoExtractUi"
-            android:importantForAutofill="no"
-            android:inputType="text|textNoSuggestions"
-            android:minHeight="56dp"
-            android:paddingStart="18dp"
-            android:paddingEnd="18dp"
-            android:singleLine="true"
-            android:textColor="@color/text"
-            android:textColorHint="@color/card_sub"
-            android:textCursorDrawable="@null"
-            android:textSize="18sp" />
+            <!-- Thumb-reach search button: shown only while the keyboard is closed. -->
+            <ImageView
+                android:id="@+id/searchFab"
+                android:layout_width="56dp"
+                android:layout_height="56dp"
+                android:layout_gravity="bottom|end"
+                android:layout_marginEnd="34dp"
+                android:layout_marginBottom="16dp"
+                android:background="@drawable/search_fab_bg"
+                android:contentDescription="Search"
+                android:elevation="6dp"
+                android:padding="16dp"
+                android:src="@drawable/ic_search"
+                android:visibility="gone" />
+        </FrameLayout>
     </LinearLayout>
 </FrameLayout>

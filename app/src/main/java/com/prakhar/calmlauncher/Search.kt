@@ -22,10 +22,14 @@ sealed class Row {
     data class SettingsSearch(val query: String) : Row()
     data class Contact(val name: String, val uri: Uri) : Row()
     data class Web(val query: String) : Row()
+    /** "AumVerse Launcher settings" (search for launcher / aumverse / home screen). */
+    object LauncherSettings : Row()
     /** Letter heading in the A–Z list (not clickable). */
     data class Header(val letter: String) : Row()
     /** One row of the grid layout: up to N apps side by side. */
     data class GridRow(val apps: List<AppEntry>) : Row()
+    /** "Recent" strip at the top of the A–Z list. */
+    data class Recent(val apps: List<AppEntry>) : Row()
 }
 
 /** Small expression evaluator for the search box: + - * / % ^ and brackets. No network, no library. */
@@ -195,7 +199,10 @@ object SettingShortcuts {
     }
 
     /** Opens the Settings app's own search (falls back to Settings home). */
-    fun settingsSearchIntent(): Intent = Intent(Settings.ACTION_APP_SEARCH_SETTINGS)
+    /** Settings search, opened with [query] already in its search box (the "query" extra). */
+    fun settingsSearchIntent(query: String? = null): Intent = Intent(Settings.ACTION_APP_SEARCH_SETTINGS).apply {
+        if (!query.isNullOrBlank()) putExtra(android.app.SearchManager.QUERY, query)
+    }
 }
 
 /** Contacts in search. Runs a single filtered query per keystroke, only when the user enabled it. */
@@ -220,4 +227,15 @@ object ContactSearch {
         }
         return out
     }
+}
+
+/** Recently opened apps for the top of the app list: newest first, no duplicates, capped. */
+object Recents {
+    const val MAX = 8
+
+    fun push(list: List<String>, key: String): List<String> = (listOf(key) + list.filter { it != key }).take(MAX)
+
+    /** Only apps still installed and not hidden, up to [limit]. */
+    fun visible(list: List<String>, installed: Set<String>, hidden: Set<String>, limit: Int): List<String> =
+        list.filter { it in installed && it !in hidden }.take(limit)
 }

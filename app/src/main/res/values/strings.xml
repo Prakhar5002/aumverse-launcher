@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="lock_service_description">Lets AumVerse Launcher turn the screen off when you double-tap empty space on the home screen. It reads nothing on your screen.</string>
+    <string name="search_hint">Search apps, contacts, settings…</string>
 </resources>

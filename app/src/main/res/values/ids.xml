@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- WidgetStyle bookkeeping on a widget's container (View.setTag needs real ids). -->
+    <item type="id" name="widget_style" />
+    <item type="id" name="widget_style_wall" />
+    <item type="id" name="widget_style_hooked" />
+    <item type="id" name="widget_style_original_bg" />
+    <item type="id" name="widget_style_sig" />
+    <item type="id" name="widget_style_card" />
+</resources>

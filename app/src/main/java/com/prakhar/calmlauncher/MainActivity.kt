@@ -37,15 +37,19 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.BaseAdapter
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.SectionIndexer
 import android.widget.TextClock
 import android.widget.TextView
 import android.widget.Toast
+import com.prakhar.calmlauncher.ios.IosUiFactory
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import kotlin.math.abs
@@ -60,18 +64,23 @@ import kotlin.math.max
  *  - Optional features that need a system service (dots, double-tap lock) are off until turned on.
  *  - No icons, no animations, no network.
  */
-class MainActivity : Activity() {
+class MainActivity : Activity(), Shell {
 
-    private lateinit var prefs: Prefs
+    override lateinit var prefs: Prefs
     private lateinit var repo: AppRepo
     private lateinit var launcherApps: LauncherApps
     private lateinit var widgetManager: AppWidgetManager
-    private lateinit var widgetHost: AppWidgetHost
-    private lateinit var icons: IconCache
+    override lateinit var widgetHost: AppWidgetHost
+    override lateinit var icons: IconCache
 
     private lateinit var home: View
+    private lateinit var root: View
+    private lateinit var uiContainer: FrameLayout
     private lateinit var drawer: View
     private lateinit var clockBox: View
+    private val analogFace by lazy { AnalogDateView(this) }
+    private val dotFace by lazy { DotMatrixClockView(this) }
+    private val lcdFace by lazy { LcdClockView(this) }
     private lateinit var clockHour: TextClock
     private lateinit var clockMin: TextClock
     private lateinit var clockClassic: TextClock
@@ -116,23 +125,63 @@ class MainActivity : Activity() {
     private lateinit var hint: TextView
     private lateinit var list: ListView
     private lateinit var search: EditText
+    private lateinit var searchFab: View
+    private lateinit var infoChips: LinearLayout
+    private lateinit var homeAlpha: AlphabetBar
+    private var letterPanel: View? = null
     private lateinit var alphabet: AlphabetBar
     private lateinit var gestures: GestureDetector
 
     private val adapter = RowAdapter()
     private val main = Handler(Looper.getMainLooper())
-    private var apps: List<AppEntry> = emptyList()
+    override var apps: List<AppEntry> = emptyList()
+        private set
+    override val activity: Activity get() = this
+
+    /** The active home UI. Minimal lives in this file (see MinimalAdapter); other UIs are separate classes. */
+    private val minimalUi = MinimalAdapter()
+    private var ui: HomeUi = minimalUi
+    private val isMinimal get() = ui === minimalUi
     private var appsDirty = true
     private var resumed = false
+    /** Asked Android to make us the home app during this app session (once per launch, never nags). */
+    private var askedHomeRole = false
+
+    private fun isDefaultHome(): Boolean = try {
+        getSystemService(android.app.role.RoleManager::class.java).isRoleHeld(android.app.role.RoleManager.ROLE_HOME)
+    } catch (e: Exception) { true }
+
+    /** Android's own "Set as default home app?" prompt; falls back to the system screen if it can't be shown. */
+    private fun requestDefaultHome() {
+        askedHomeRole = true
+        try {
+            val rm = getSystemService(android.app.role.RoleManager::class.java)
+            if (rm.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME) && !rm.isRoleHeld(android.app.role.RoleManager.ROLE_HOME)) {
+                @Suppress("DEPRECATION")
+                startActivityForResult(rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_HOME), REQ_HOME_ROLE)
+                return
+            }
+        } catch (e: Exception) {}
+        safeStart(Intent(Settings.ACTION_HOME_SETTINGS))
+    }
     private var drawerOpen = false
     private var touchOnWidget = false
+    private var drawerOpenedMidGesture = false
     private var pendingWidgetId = -1
     private var infoSeq = 0
     /**
      * A launcher must never let Back leave home: the system would push this task to the background and
      * show whatever home task is behind it (e.g. One UI Home). Back only closes the app list; on home it does nothing.
      */
-    private val backCallback = OnBackInvokedCallback { if (drawerOpen) closeDrawer() }
+    private val backCallback = OnBackInvokedCallback {
+        when {
+            clockMoving -> endClockMove()
+            settingsOpen -> if (settingsScreen?.back() != true) closeSettings()
+            letterPanel != null -> closeLetterPanel()
+            drawerOpen -> closeDrawer()
+            else -> ui.onBack()
+        }
+    }
 
     /** Event-driven: the system calls this only when packages change. Zero cost while idle. */
     private val packageCallback = object : LauncherApps.Callback() {
@@ -153,10 +202,17 @@ class MainActivity : Activity() {
         widgetHost = AppWidgetHost(applicationContext, WIDGET_HOST_ID)
         icons = IconCache(this, getColor(R.color.text))
 
-        val root = findViewById<View>(R.id.root)
+        root = findViewById(R.id.root)
+        uiContainer = findViewById(R.id.uiContainer)
         home = findViewById(R.id.home)
         drawer = findViewById(R.id.drawer)
         clockBox = findViewById(R.id.clockBox)
+        // Drawn clock faces (added in code; one visible at a time like the XML ones).
+        (clockBox as LinearLayout).apply {
+            addView(analogFace, LinearLayout.LayoutParams(-2, -2))
+            addView(dotFace, LinearLayout.LayoutParams(-2, -2))
+            addView(lcdFace, LinearLayout.LayoutParams(-2, -2))
+        }
         clockHour = findViewById(R.id.clockHour)
         clockMin = findViewById(R.id.clockMin)
         clockClassic = findViewById(R.id.clockClassic)
@@ -206,24 +262,52 @@ class MainActivity : Activity() {
         list = findViewById(R.id.list)
         search = findViewById(R.id.search)
         alphabet = findViewById(R.id.alphabet)
+        alphabet.compact = true
+        // Browsing starts a third of the way down (thumb reach); rows scroll up into the space and fade.
+        list.addOnLayoutChangeListener { _, _, t, _, b, _, ot, _, ob -> if (b - t != ob - ot) applyListTopSpace() }
+        searchFab = findViewById(R.id.searchFab)
+        infoChips = findViewById(R.id.infoChips)
+        searchFab.setOnClickListener { startSearch() }
+        secretHold(searchFab) { HiddenLock.unlock(this, prefs) { hiddenAppsSheet() } } // hold 3 s → PIN → hidden apps
+        Motion.userEnabled = prefs.animations
+        homeAlpha = findViewById(R.id.homeAlpha)
+        // Auto clock colour follows wallpaper changes.
+        try { android.app.WallpaperManager.getInstance(this).addOnColorsChangedListener(wallpaperColorsListener, main) } catch (e: Exception) {}
+        home.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> if (!clockMoving) home.post { applyClockOffset() } }
+        homeAlpha.showBubble = false
+        homeAlpha.compact = true // same compact, thumb-reach index as the app list
+        homeAlpha.onPick = { i -> homeAlpha.letters.getOrNull(i)?.let { showLetterPanel(it) } }
+        homeAlpha.onRelease = { letterPanelLetter?.let { openListAtLetter(it) } }
         alphabet.onPick = { i ->
             window.insetsController?.hide(WindowInsets.Type.ime()) // more room while browsing by letter
             list.setSelection(adapter.getPositionForSection(i))
         }
 
         // Edge-to-edge (enforced on Android 15): pad for status bar, nav bar and keyboard.
+        // Edge-to-edge (enforced on Android 15): pad for status/nav bars. Only the app list makes room for the
+        // keyboard — if the whole screen shrank, favourites refreshed while the keyboard was up (e.g. a notification
+        // changing a dot) were auto-fitted to the smaller space and stayed small after the list closed.
         root.setOnApplyWindowInsetsListener { v, insets ->
-            val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
-            v.setPadding(b.left, b.top, b.right, b.bottom)
+            val bars = insets.getInsets(WindowInsets.Type.systemBars())
+            val ime = insets.getInsets(WindowInsets.Type.ime())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            drawer.setPadding(drawer.paddingLeft, drawer.paddingTop, drawer.paddingRight, (ime.bottom - bars.bottom).coerceAtLeast(0))
+            if (drawerOpen) onKeyboardChanged(insets.isVisible(WindowInsets.Type.ime()))
+            imeListener?.invoke((ime.bottom - bars.bottom).coerceAtLeast(0))
             WindowInsets.CONSUMED
+        }
+        // Safety net: whenever the home area changes height, re-fit the favourites to the real space.
+        home.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (isMinimal && bottom - top != oldBottom - oldTop && bottom - top > 0) home.post { fitHome() }
         }
 
         clockBox.setOnClickListener { safeStart(Intent(AlarmClock.ACTION_SHOW_ALARMS)) }
-        clockBox.setOnLongClickListener { settingsMenu(); true } // settings even when home has no empty space
+        clockBox.setOnLongClickListener { startClockMove(); true } // edit mode (move clock, wallpaper, widgets, settings)
         date.setOnClickListener {
             safeStart(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALENDAR))
         }
-        home.setOnLongClickListener { settingsMenu(); true }
+        // Long-press empty space: edit mode with a Done button (Settings is one tap from there), not Settings directly.
+        home.setOnLongClickListener { startClockMove(); true }
 
         list.adapter = adapter
         defaultSelector // capture before any change
@@ -236,7 +320,10 @@ class MainActivity : Activity() {
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun afterTextChanged(s: Editable?) = adapter.filter(s?.toString().orEmpty())
+            override fun afterTextChanged(s: Editable?) {
+                adapter.filter(s?.toString().orEmpty())
+                applyListTopSpace()
+            }
         })
         // Keyboard "Go" runs the top result (app, calculator, setting, contact or web search).
         search.setOnEditorActionListener { _, id, _ ->
@@ -251,6 +338,14 @@ class MainActivity : Activity() {
         refresh()
         applyListLayout()
         renderWidgets()
+        // Start in the saved UI style (Minimal by default).
+        applyWallpaperFor(minimalUi)
+        if (prefs.uiStyle != minimalUi.id) {
+            minimalUi.detach()
+            ui = IosUiFactory.create(this)
+            applyWallpaperFor(ui)
+            ui.attach(uiContainer)
+        }
     }
 
     // ---------- gestures ----------
@@ -280,7 +375,7 @@ class MainActivity : Activity() {
             }
             if (vertical) {
                 if (abs(dy) < minDist || abs(vy) < 500f) return false
-                if (dy < 0) openDrawer() else expandNotifications()
+                if (dy < 0) { if (prefs.homeSwipeUp == 1) openSearch() else openDrawer() } else expandNotifications()
             } else {
                 if (abs(dx) < minDist || abs(vx) < 500f) return false
                 swipeApp(if (dx > 0) prefs.swipeRight else prefs.swipeLeft, if (dx > 0) "right" else "left")
@@ -362,6 +457,22 @@ class MainActivity : Activity() {
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         lastRawY = ev.rawY
+        if (settingsOpen || letterPanel != null) return super.dispatchTouchEvent(ev) // no home gestures under overlays
+        clockMoveBar?.let { bar ->
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN && hit(bar, ev)) moveOnBar = true
+            if (moveOnBar) { if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) moveOnBar = false; return super.dispatchTouchEvent(ev) }
+            handleClockDrag(ev); return true
+        }
+        // Non-Minimal UIs handle their own home gestures; the app list (drawer) keeps the shared ones.
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) drawerOpenedMidGesture = false
+        if (!isMinimal && !drawerOpen) {
+            val consumed = ui.onTouch(ev)
+            val r = if (consumed) true else super.dispatchTouchEvent(ev)
+            if (drawerOpen) drawerOpenedMidGesture = true // e.g. iOS swipe-down search opened during this touch
+            return r
+        }
+        // The rest of the swipe that opened the list must not be read as "close it" (gestures never saw its DOWN).
+        if (drawerOpenedMidGesture) return super.dispatchTouchEvent(ev)
         dragView?.let { v ->
             // First event after the lift: cancel the row's own press so it doesn't also count as a tap.
             if (dragNeedsCancel) {
@@ -376,7 +487,9 @@ class MainActivity : Activity() {
         // Touches that start on a widget belong to the widget (no swipe/double-tap handling).
         if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
             touchOnWidget = !drawerOpen && (
-                (widgetBox.childCount > 0 && hit(widgetBox, ev)) ||
+                (homeAlpha.visibility == View.VISIBLE && hit(homeAlpha, ev) && ev.rawX > resources.displayMetrics.widthPixels - dp(48f) &&
+                    ev.rawY >= homeAlphaIndexTopOnScreen() - dp(26f)) ||
+                    (widgetBox.childCount > 0 && hit(widgetBox, ev)) ||
                     ((btnLeft.visibility == View.VISIBLE && hit(btnLeft, ev)) || (btnRight.visibility == View.VISIBLE && hit(btnRight, ev)))
                 )
         }
@@ -397,22 +510,34 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        if (prefs.widgets.isNotEmpty()) widgetHost.startListening() // widgets update only while visible
+        if (isMinimal && prefs.widgets.isNotEmpty()) widgetHost.startListening() // widgets update only while visible
+        ui.onStart()
     }
 
     override fun onResume() {
         super.onResume()
+        // Focus mode is still on (only Exit ends it): Home lands here, so go straight back to it.
+        // …but only within the same boot: after a restart Focus is off (it shouldn't ambush you days later).
+        if (prefs.focusActive && prefs.focusBoot != bootCount(this)) prefs.focusActive = false
+        if (prefs.focusActive) { safeStart(Intent(this, FocusActivity::class.java)); }
+        // Opened from the app list but not the home app yet: offer Android's prompt once per launch.
+        else if (!askedHomeRole && !isDefaultHome()) window.decorView.post { if (!isFinishing) requestDefaultHome() }
         resumed = true
-        if (appsDirty) refresh() else renderFavourites()
-        updateInfo()
-        updateWeather()
-        startWordClock()
-        applyCornerButtons()
-        NotificationDots.onChange = { renderFavourites() }
+        if (appsDirty) refresh() else if (isMinimal) renderFavourites()
+        if (isMinimal) {
+            updateInfo()
+            updateWeather()
+            startWordClock()
+            applyCornerButtons()
+        }
+        ui.onResume()
+        refreshSettings() // e.g. came back from a permission screen
+        NotificationDots.onChange = { if (isMinimal) renderFavourites() else ui.onDotsChanged() }
     }
 
     override fun onPause() {
         resumed = false
+        ui.onPause()
         stopWordClock()
         try { cameraManager.unregisterTorchCallback(torchCallback) } catch (e: Exception) {}
         NotificationDots.onChange = null
@@ -422,23 +547,29 @@ class MainActivity : Activity() {
     override fun onStop() {
         super.onStop()
         try { widgetHost.stopListening() } catch (e: Exception) {}
+        ui.onStop()
         closeDrawer() // come back to a clean home screen
     }
 
     @Deprecated("Legacy back path; kept so Back can never finish the launcher on any device")
     @Suppress("DEPRECATION", "MissingSuperCall")
     override fun onBackPressed() {
-        if (drawerOpen) closeDrawer() // never call super: that would finish/move the home task
+        when { clockMoving -> endClockMove(); settingsOpen -> if (settingsScreen?.back() != true) closeSettings(); letterPanel != null -> closeLetterPanel(); drawerOpen -> closeDrawer(); else -> ui.onBack() } // never call super
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        endClockMove()
+        closeSettings()
+        closeLetterPanel()
         closeDrawer() // Home pressed while the list is open
+        ui.onHomePressed()
     }
 
     override fun onDestroy() {
         onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)
         launcherApps.unregisterCallback(packageCallback)
+        try { android.app.WallpaperManager.getInstance(this).removeOnColorsChangedListener(wallpaperColorsListener) } catch (e: Exception) {}
         main.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
@@ -456,10 +587,11 @@ class MainActivity : Activity() {
         appsDirty = false
         val hidden = prefs.hidden
         adapter.setApps(apps.filter { it.key !in hidden })
-        renderFavourites()
+        if (isMinimal) renderFavourites() else ui.onAppsChanged()
+        applyHomeAlpha()
     }
 
-    private fun byKey(key: String?) = if (key == null) null else apps.firstOrNull { it.key == key }
+    override fun byKey(key: String?) = if (key == null) null else apps.firstOrNull { it.key == key }
 
     // ---------- look ----------
 
@@ -482,8 +614,11 @@ class MainActivity : Activity() {
         show(flipBox, style == STYLE_FLIP)
         show(minimalBox, style == STYLE_MINIMAL)
         show(circleBox, style == STYLE_CIRCLE)
-        // Card and circle styles carry their own date; the others use the accent line + date row below.
-        val ownDate = style == STYLE_MODERN || style == STYLE_WEATHER || style == STYLE_CIRCLE
+        show(analogFace, style == STYLE_ANALOG)
+        show(dotFace, style == STYLE_DOTS)
+        show(lcdFace, style == STYLE_LCD)
+        // Card, circle and analog styles carry their own date; the others use the accent line + date row below.
+        val ownDate = style == STYLE_MODERN || style == STYLE_WEATHER || style == STYLE_CIRCLE || style == STYLE_ANALOG
         show(accent, !ownDate)
         show(date, !ownDate)
         card.setBackgroundResource(if (style == STYLE_WEATHER) R.drawable.card_weather else R.drawable.card_modern)
@@ -496,6 +631,7 @@ class MainActivity : Activity() {
         flipMin.typeface = if (custom) family() else medium
         minimalHour.typeface = if (custom) family() else Typeface.create("sans-serif-thin", Typeface.NORMAL)
         minimalMin.typeface = if (custom) family() else medium
+        applyClockColor()
         updateWordClock()
         updateWeather()
         updateInfo()
@@ -504,6 +640,10 @@ class MainActivity : Activity() {
         hint.typeface = family()
         search.typeface = family()
         search.setTextSize(TypedValue.COMPLEX_UNIT_SP, LIST_SIZES[prefs.textSize.coerceIn(LIST_SIZES.indices)])
+        // Placeholder stays small and quiet whatever the list text size; typed text keeps the bigger size.
+        search.hint = android.text.SpannableString(getString(R.string.search_hint)).apply {
+            setSpan(android.text.style.AbsoluteSizeSpan(14, true), 0, length, android.text.Spanned.SPAN_INCLUSIVE_INCLUSIVE)
+        }
         adapter.notifyDataSetChanged()
         renderFavourites()
     }
@@ -512,7 +652,7 @@ class MainActivity : Activity() {
         favBox.removeAllViews()
         // Home holds at most MAX_FAVOURITES; older saves with more are trimmed once (first ones kept).
         if (prefs.favourites.size > MAX_FAVOURITES) prefs.favourites = prefs.favourites.take(MAX_FAVOURITES)
-        val favs = prefs.favourites.mapNotNull { byKey(it) }
+        val favs = prefs.favourites.mapNotNull { shownByKey(it) } // hidden apps leave the home screen too
         val dots = if (prefs.notificationDots) NotificationDots.packages else emptySet()
         val size = prefs.homeAppSp.toFloat()
         val tf = family()
@@ -521,7 +661,7 @@ class MainActivity : Activity() {
                 text = if (app.component.packageName in dots) withDot(app.label) else app.label
                 typeface = tf
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
-                setTextColor(getColor(R.color.text))
+                setTextColor(homeText())
                 setPadding(0, dp(10f).toInt(), 0, dp(10f).toInt())
                 isSingleLine = true
                 tag = app
@@ -566,13 +706,18 @@ class MainActivity : Activity() {
     }
 
     private fun applyFit(f: Fit) {
-        clockHour.setTextSize(TypedValue.COMPLEX_UNIT_SP, f.clockSp)
-        clockMin.setTextSize(TypedValue.COMPLEX_UNIT_SP, f.clockSp)
-        (clockMin.layoutParams as LinearLayout.LayoutParams).topMargin = -dp(18f * f.clockSp / 112f).toInt()
-        clockClassic.setTextSize(TypedValue.COMPLEX_UNIT_SP, f.clockSp * 0.75f)
-        clockWords.setTextSize(TypedValue.COMPLEX_UNIT_SP, f.clockSp * 0.46f)
+        // User's clock size on top of the auto-fit level (auto-fit still shrinks it if apps would overflow).
+        val clockSp = f.clockSp * prefs.clockScale.coerceIn(CLOCK_SCALE_MIN, CLOCK_SCALE_MAX) / 100f
+        clockHour.setTextSize(TypedValue.COMPLEX_UNIT_SP, clockSp)
+        clockMin.setTextSize(TypedValue.COMPLEX_UNIT_SP, clockSp)
+        (clockMin.layoutParams as LinearLayout.LayoutParams).topMargin = -dp(18f * clockSp / 112f).toInt()
+        clockClassic.setTextSize(TypedValue.COMPLEX_UNIT_SP, clockSp * 0.75f)
+        clockWords.setTextSize(TypedValue.COMPLEX_UNIT_SP, clockSp * 0.46f)
         // New styles scale with the same factor.
-        val k = f.clockSp / 112f
+        val k = clockSp / 112f
+        analogFace.scale = k
+        dotFace.scale = k
+        lcdFace.scale = k
         cardTime.setTextSize(TypedValue.COMPLEX_UNIT_SP, 58f * maxOf(k, 0.7f))
         flipHour.setTextSize(TypedValue.COMPLEX_UNIT_SP, 84f * k)
         flipMin.setTextSize(TypedValue.COMPLEX_UNIT_SP, 84f * k)
@@ -609,7 +754,7 @@ class MainActivity : Activity() {
         val mode = prefs.iconMode
         if (app == null || mode == 0) { tv.setCompoundDrawablesRelative(null, null, null, null); return }
         // Full-colour icons read better slightly larger than the white glyphs.
-        val scale = if (mode == 2) 1.3f else 1.05f
+        val scale = (if (mode == 2) 1.3f else 1.05f) * prefs.iconSize.coerceIn(70, 160) / 100f
         val size = (TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, textSp, resources.displayMetrics) * scale).toInt()
         val src = if (mode == 2) icons.getOriginal(app) else icons.get(app)
         val d = src.constantState?.newDrawable(resources)?.mutate() ?: src
@@ -672,9 +817,43 @@ class MainActivity : Activity() {
         vis(cardDivider, battery || time)
     }
 
+    /** Battery / screen time as chips (icon + text) instead of a faint text line. */
+    private var lastInfoParts: List<String> = emptyList()
+
+    /** Re-colour the chips (wallpaper/dim changed) without re-reading battery or screen time. */
+    private fun restyleInfo() { if (lastInfoParts.isNotEmpty()) showInfo(lastInfoParts) }
+
     private fun showInfo(parts: List<String>) {
-        info.text = parts.joinToString("  ·  ")
-        info.visibility = if (parts.isEmpty()) View.GONE else View.VISIBLE
+        lastInfoParts = parts
+        info.visibility = View.GONE
+        infoChips.removeAllViews()
+        val onWall = prefs.minimalWallpaper
+        parts.forEach { part ->
+            val (kind, text) = when {
+                part.endsWith("screen time") -> StatusIconView.Kind.TIMER to part.removeSuffix(" screen time")
+                part.startsWith("screen time") -> StatusIconView.Kind.TIMER to "needs access"
+                else -> StatusIconView.Kind.BATTERY to part.substringBefore(" ")
+            }
+            val pct = part.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+            val icon = if (kind == StatusIconView.Kind.BATTERY) StatusIconView(this, kind, pct, part.contains("charging"))
+            else StatusIconView(this, kind)
+            infoChips.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(dp(10f).toInt(), dp(6f).toInt(), dp(12f).toInt(), dp(6f).toInt())
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(16f)
+                    setColor(homeSurface())
+                }
+                addView(icon, LinearLayout.LayoutParams(dp(16f).toInt(), dp(16f).toInt()))
+                addView(TextView(this@MainActivity).apply {
+                    this.text = text; textSize = 13f; typeface = family()
+                    setTextColor(getColor(R.color.text)); setPadding(dp(6f).toInt(), 0, 0, 0)
+                })
+            }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8f).toInt() })
+        }
+        infoChips.visibility = if (parts.isEmpty()) View.GONE else View.VISIBLE
+        applyClockColor()
         fitHome()
     }
 
@@ -693,19 +872,22 @@ class MainActivity : Activity() {
         CAMERA("camera", "Camera", R.drawable.ic_camera),
         LOCK("lock", "Lock screen", R.drawable.ic_lock),
         ASSISTANT("assistant", "Google Assistant / Gemini", R.drawable.ic_mic),
+        FOCUS("focus", "Focus mode", R.drawable.ic_focus),
         APP("app", "An app…", 0);
 
         companion object { fun of(id: String?) = entries.firstOrNull { it.id == id } }
     }
 
     private fun leftAction() = prefs.cornerLeft ?: CornerAction.PHONE.id
-    private fun rightAction() = prefs.cornerRight ?: CornerAction.QUICK.id
+    private fun rightAction() = prefs.cornerRight ?: CornerAction.FOCUS.id
 
     private fun applyCornerButtons() {
+        if (!isMinimal) { btnLeft.visibility = View.GONE; btnRight.visibility = View.GONE; return }
         val left = leftAction()
         val right = rightAction()
         setupCorner(btnLeft, left)
         setupCorner(btnRight, right)
+        styleCornerButtons()
         val any = left != CornerAction.NONE.id || right != CornerAction.NONE.id
         // Keep the home column clear of the buttons.
         val bottom = if (any) dp(22f + 52f + 18f).toInt() else dp(32f).toInt()
@@ -718,6 +900,7 @@ class MainActivity : Activity() {
             try { cameraManager.registerTorchCallback(torchCallback, main) } catch (e: Exception) {}
         }
         refreshCornerState()
+        if (clockMoving) { btnLeft.visibility = View.GONE; btnRight.visibility = View.GONE } // edit mode keeps them hidden
     }
 
     private fun setupCorner(btn: android.widget.ImageButton, id: String) {
@@ -725,7 +908,7 @@ class MainActivity : Activity() {
         btn.visibility = if (action == CornerAction.NONE || drawerOpen) View.GONE else View.VISIBLE
         btn.setPadding(dp(15f).toInt(), dp(15f).toInt(), dp(15f).toInt(), dp(15f).toInt())
         if (action == CornerAction.APP) {
-            val app = byKey(id.removePrefix("app:"))
+            val app = shownByKey(id.removePrefix("app:"))
             if (app == null) { btn.visibility = View.GONE; return }
             btn.setImageDrawable(if (prefs.iconMode == 1) icons.get(app) else icons.getOriginal(app))
             btn.imageTintList = null
@@ -765,10 +948,11 @@ class MainActivity : Activity() {
             CornerAction.FLASH -> toggleTorch()
             CornerAction.DND -> toggleDnd()
             CornerAction.FINDER -> openFinder()
-            CornerAction.SEARCH -> { openDrawer(); search.requestFocus(); window.insetsController?.show(WindowInsets.Type.ime()) }
+            CornerAction.SEARCH -> openSearch()
             CornerAction.CAMERA -> safeStart(Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA))
             CornerAction.LOCK -> lockScreen()
             CornerAction.ASSISTANT -> safeStart(Intent(Intent.ACTION_VOICE_COMMAND).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            CornerAction.FOCUS -> openFocus()
             else -> {}
         }
     }
@@ -787,10 +971,12 @@ class MainActivity : Activity() {
                     val v = if (key == null) CornerAction.NONE.id else "app:$key"
                     if (left) prefs.cornerLeft = v else prefs.cornerRight = v
                     applyCornerButtons()
+                    refreshSettings()
                 }
             } else {
                 if (left) prefs.cornerLeft = a.id else prefs.cornerRight = a.id
                 applyCornerButtons()
+                refreshSettings()
                 if (a == CornerAction.DND && !dndAccess()) askDndAccess()
                 if (a == CornerAction.LOCK && !LockService.isEnabled) lockScreen()
             }
@@ -798,7 +984,7 @@ class MainActivity : Activity() {
     }
 
     private fun cornerLabel(id: String): String =
-        if (id.startsWith("app:")) byKey(id.removePrefix("app:"))?.label ?: "App" else CornerAction.of(id)?.label?.substringBefore(" (") ?: "None"
+        if (id.startsWith("app:")) shownByKey(id.removePrefix("app:"))?.label ?: "None" else CornerAction.of(id)?.label?.substringBefore(" (") ?: "None"
 
     // --- flashlight (no CAMERA permission needed) ---
 
@@ -878,13 +1064,6 @@ class MainActivity : Activity() {
 
     // ---------- clock style + weather ----------
 
-    private fun pickClockStyle(style: Int) {
-        prefs.clockStyle = style
-        applyStyle()
-        startWordClock()
-        if ((style == STYLE_MODERN || style == STYLE_WEATHER) && prefs.weatherCity == null) askCity()
-    }
-
     private val usesWeather get() = prefs.clockStyle == STYLE_MODERN || prefs.clockStyle == STYLE_WEATHER
 
     /** Shows cached weather; refreshes in the background only if a weather style is on and the cache is >1h old. */
@@ -951,14 +1130,15 @@ class MainActivity : Activity() {
 
     // ---------- word clock ----------
 
-    /** Minute tick only while home is visible and the Words style is on; the other styles use TextClock. */
+    /** Minute tick only while home is visible and a drawn style (Words, Analog, Dots, LCD) is on; the rest use TextClock. */
     private var tickRegistered = false
     private val tickReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(c: android.content.Context?, i: Intent?) = updateWordClock()
     }
 
     private fun startWordClock() {
-        if (prefs.clockStyle != 2 || !resumed || tickRegistered) { if (prefs.clockStyle != 2) stopWordClock(); return }
+        val needs = prefs.clockStyle in TICK_STYLES
+        if (!needs || !resumed || tickRegistered) { if (!needs) stopWordClock(); updateWordClock(); return }
         registerReceiver(tickReceiver, android.content.IntentFilter().apply {
             addAction(Intent.ACTION_TIME_TICK); addAction(Intent.ACTION_TIME_CHANGED); addAction(Intent.ACTION_TIMEZONE_CHANGED)
         })
@@ -973,7 +1153,12 @@ class MainActivity : Activity() {
     }
 
     private fun updateWordClock() {
-        if (prefs.clockStyle != 2) return
+        when (prefs.clockStyle) {
+            STYLE_ANALOG -> { analogFace.invalidate(); return }
+            STYLE_DOTS -> { dotFace.invalidate(); return }
+            STYLE_LCD -> { lcdFace.update(); return }
+        }
+        if (prefs.clockStyle != STYLE_WORDS) return
         val now = java.util.Calendar.getInstance()
         clockWords.text = WordClock.format(
             now.get(java.util.Calendar.HOUR_OF_DAY), now.get(java.util.Calendar.MINUTE),
@@ -991,20 +1176,36 @@ class MainActivity : Activity() {
 
     // ---------- drawer ----------
 
-    private fun openDrawer() {
+    private fun openDrawer(searchMode: Boolean = prefs.autoKeyboard) {
         if (drawerOpen) return
         drawerOpen = true
+        homeAlpha.visibility = View.GONE
+        closeLetterPanel()
         adapter.counts = prefs.allCounts()
         search.setText("")
         list.setSelection(0)
+        // Wallpaper shows through the app list too, blurred so icons and names stay clear; plain black otherwise.
+        val showWall = !isMinimal || prefs.minimalWallpaper
+        val blur = showWall && blurSupported()
+        if (blur) window.setBackgroundBlurRadius(dp(36f).toInt())
+        drawerCover = when {
+            !showWall -> Color.BLACK
+            !blur -> Color.argb(205, 0, 0, 0) // no blur on this phone: dim harder instead
+            isMinimal && homeOnLight() -> Color.argb(200, 0, 0, 0) // light wallpaper: white names need a dark base
+            isMinimal -> Color.argb(90, 0, 0, 0) // on top of home's own dim
+            else -> Color.argb(140, 0, 0, 0)
+        }
+        drawer.setBackgroundColor(Color.TRANSPARENT) // the root paints it, edge to edge
         drawer.visibility = View.VISIBLE
+        applyRootCover()
+        list.post { applyListTopSpace(); list.setSelection(0) } // list only has a height once visible
+        // Browse mode (floating button, no bar) unless the list should open straight into search.
+        setSearchBar(searchMode)
         home.visibility = View.INVISIBLE
+        uiContainer.visibility = View.INVISIBLE // iOS pages mustn't show through
         btnLeft.visibility = View.GONE
         btnRight.visibility = View.GONE
-        if (prefs.autoKeyboard) {
-            search.requestFocus()
-            window.insetsController?.show(WindowInsets.Type.ime())
-        }
+        if (searchMode) startSearch()
     }
 
     private fun closeDrawer() {
@@ -1014,8 +1215,15 @@ class MainActivity : Activity() {
         search.clearFocus()
         search.setText("")
         drawer.visibility = View.GONE
-        home.visibility = View.VISIBLE
+        applyRootCover()
+        searchFab.animate().cancel(); searchFab.visibility = View.GONE
+        search.visibility = View.GONE
+        uiContainer.visibility = View.VISIBLE
+        if (blurSupported()) window.setBackgroundBlurRadius(0) // Minimal home: no blur cost
+        ui.onDrawerClosed() // iOS re-applies its own dim/blur
+        home.visibility = if (isMinimal) View.VISIBLE else View.GONE // never reveal Minimal under another UI
         applyCornerButtons()
+        applyHomeAlpha()
     }
 
     // ---------- opening things ----------
@@ -1031,16 +1239,16 @@ class MainActivity : Activity() {
             is Row.Contact -> safeStart(Intent(Intent.ACTION_VIEW, row.uri))
             is Row.Web -> webSearch(row.query)
             is Row.SettingsSearch -> {
-                // Settings search can't receive the text, so copy it for a quick paste.
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("search", row.query))
-                try { startActivity(SettingShortcuts.settingsSearchIntent()) } catch (e: Exception) { safeStart(Intent(Settings.ACTION_SETTINGS)) }
-                toast("Paste “${row.query}” in Settings search")
+                // Opens Settings search with the text already typed in.
+                try { startActivity(SettingShortcuts.settingsSearchIntent(row.query)) } catch (e: Exception) { safeStart(Intent(Settings.ACTION_SETTINGS)) }
             }
+            is Row.LauncherSettings -> { closeDrawer(); settingsMenu() }
+            is Row.Recent -> {} // its cells handle their own taps
             is Row.Header, is Row.GridRow -> {} // headings aren't tappable; grid cells handle their own taps
         }
     }
 
-    private fun launch(app: AppEntry) {
+    override fun launch(app: AppEntry) {
         if (app.key in prefs.mindful) mindfulLaunch(app) else start(app)
     }
 
@@ -1049,6 +1257,7 @@ class MainActivity : Activity() {
         try {
             launcherApps.startMainActivity(app.component, app.user, null, null)
             prefs.bump(app.key)
+            prefs.recentApps = Recents.push(prefs.recentApps, app.key)
         } catch (e: Exception) {
             toast("Can't open ${app.label}")
             markDirty()
@@ -1075,9 +1284,12 @@ class MainActivity : Activity() {
         main.postDelayed(tick, 1000)
     }
 
+    /** An app for a shortcut (swipe / corner button / favourite) — never a hidden one. */
+    private fun shownByKey(key: String?) = byKey(key)?.takeIf { it.key !in prefs.hidden }
+
     private fun swipeApp(key: String?, side: String) {
-        val app = byKey(key)
-        if (app == null) toast("Long-press home → Swipe $side to pick an app") else launch(app)
+        val app = shownByKey(key)
+        if (app == null) toast("Long-press home → Settings → Swipe $side opens") else launch(app)
     }
 
     private fun webSearch(q: String) {
@@ -1090,7 +1302,7 @@ class MainActivity : Activity() {
 
     // ---------- double-tap to lock ----------
 
-    private fun lockScreen() {
+    override fun lockScreen() {
         if (LockService.lock()) return
         AlertDialog.Builder(this, DIALOG_THEME)
             .setTitle("Double-tap to lock")
@@ -1157,13 +1369,26 @@ class MainActivity : Activity() {
     // ---------- widgets ----------
 
     private fun addWidget() {
-        if (prefs.widgets.size >= MAX_WIDGETS) { toast("Up to $MAX_WIDGETS widgets. Remove one first."); return }
-        val providers = widgetManager.getInstalledProvidersForProfile(Process.myUserHandle())
-            .map { it to widgetName(it) }
-            .sortedBy { it.second.lowercase() }
-        if (providers.isEmpty()) { toast("No widgets installed"); return }
-        menu("Add widget", providers.map { it.second }.toTypedArray()) { which ->
-            val info = providers[which].first
+        pickWidget { id, _ -> prefs.widgets = prefs.widgets + id; widgetHost.startListening(); renderWidgets() }
+    }
+
+    /** iOS widget IDs on this phone just before a restore (see afterRestore). */
+    private var restoreOldIosWidgets: List<Int> = emptyList()
+
+    /** Who receives the next bound widget (Minimal slot or an iOS page). */
+    private var widgetCallback: ((Int, AppWidgetProviderInfo) -> Unit)? = null
+
+    /** Shared widget flow: pick provider → bind (permission prompt if needed) → configure → onBound. */
+    override fun reconfigureWidget(widgetId: Int): Boolean {
+        val info = widgetManager.getAppWidgetInfo(widgetId) ?: return false
+        if (info.configure == null || info.widgetFeatures and AppWidgetProviderInfo.WIDGET_FEATURE_RECONFIGURABLE == 0) return false
+        return try { widgetHost.startAppWidgetConfigureActivityForResult(this, widgetId, 0, REQ_RECONFIG, null); true } catch (e: Exception) { false }
+    }
+
+    override fun pickWidget(onBound: (Int, AppWidgetProviderInfo) -> Unit) {
+        widgetCallback = onBound
+        if (widgetManager.getInstalledProvidersForProfile(Process.myUserHandle()).isEmpty()) { toast("No widgets installed"); return }
+        WidgetPicker(this) { info ->
             val id = widgetHost.allocateAppWidgetId()
             if (widgetManager.bindAppWidgetIdIfAllowed(id, info.provider)) {
                 configureOrAdd(id, info)
@@ -1177,10 +1402,10 @@ class MainActivity : Activity() {
                     REQ_BIND,
                 )
             }
-        }
+        }.show()
     }
 
-    private fun widgetName(info: AppWidgetProviderInfo): String {
+    override fun widgetName(info: AppWidgetProviderInfo): String {
         val appName = try {
             packageManager.getApplicationLabel(packageManager.getApplicationInfo(info.provider.packageName, 0)).toString()
         } catch (e: Exception) {
@@ -1206,9 +1431,35 @@ class MainActivity : Activity() {
     }
 
     private fun commitWidget(id: Int) {
-        prefs.widgets = prefs.widgets + id
-        widgetHost.startListening()
-        renderWidgets()
+        val cb = widgetCallback
+        widgetCallback = null
+        val info = widgetManager.getAppWidgetInfo(id)
+        if (cb != null && info != null) cb(id, info) else widgetHost.deleteAppWidgetId(id)
+    }
+
+    /** Minimal widgets are full width; the user picks a height. Widgets that can't grow/shrink vertically say so. */
+    private fun resizeWidgetMenu() {
+        val ids = prefs.widgets
+        if (ids.isEmpty()) { toast("No widgets on home"); return }
+        fun pick(id: Int) {
+            val info = widgetManager.getAppWidgetInfo(id) ?: return
+            if (info.resizeMode and AppWidgetProviderInfo.RESIZE_VERTICAL == 0) { toast("This widget has a fixed size"); return }
+            // Only heights the widget supports (Android gives its min / max resize height).
+            val density = resources.displayMetrics.density
+            val minDp = (if (info.minResizeHeight > 0) info.minResizeHeight else info.minHeight) / density
+            val maxDp = if (info.maxResizeHeight > 0) info.maxResizeHeight / density else Float.MAX_VALUE
+            val sizes = listOf("Small" to 110, "Medium" to 180, "Large" to 280, "Extra large" to 400)
+                .filter { (_, h) -> h >= minDp * 0.9f && h <= maxDp * 1.1f }
+            if (sizes.isEmpty()) { toast("This widget has a fixed size"); return }
+            menu(widgetName(info), (sizes.map { it.first } + "Default").toTypedArray()) { w ->
+                val m = prefs.widgetSizes.toMutableMap()
+                if (w < sizes.size) m[id] = sizes[w].second.toString() else m.remove(id)
+                prefs.widgetSizes = m
+                renderWidgets()
+            }
+        }
+        if (ids.size == 1) pick(ids[0])
+        else menu("Resize widget", ids.map { id -> widgetManager.getAppWidgetInfo(id)?.let { widgetName(it) } ?: "Unknown widget" }.toTypedArray()) { pick(ids[it]) }
     }
 
     private fun removeWidgetMenu() {
@@ -1218,6 +1469,7 @@ class MainActivity : Activity() {
         menu("Remove widget", names.toTypedArray()) { which ->
             widgetHost.deleteAppWidgetId(ids[which])
             prefs.widgets = ids - ids[which]
+            prefs.widgetSizes = prefs.widgetSizes - ids[which]
             renderWidgets()
             if (prefs.widgets.isEmpty()) widgetHost.stopListening()
         }
@@ -1226,21 +1478,39 @@ class MainActivity : Activity() {
     private fun renderWidgets() {
         widgetBox.removeAllViews()
         val valid = prefs.widgets.filter { widgetManager.getAppWidgetInfo(it) != null }
-        if (valid.size != prefs.widgets.size) prefs.widgets = valid
+        if (valid.size != prefs.widgets.size) {
+            prefs.widgetSizes = prefs.widgetSizes - (prefs.widgets - valid.toSet()).toSet() // no leftover sizes
+            prefs.widgets = valid
+        }
         val density = resources.displayMetrics.density
         val widthDp = resources.displayMetrics.widthPixels / density - 56f
+        // Any number of widgets: they stack, and when the stack is taller than ~half the screen it scrolls in place.
+        val stack = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var total = 0
         for (id in valid) {
             val info = widgetManager.getAppWidgetInfo(id) ?: continue
-            val heightPx = max(info.minHeight, dp(64f).toInt())
+            val chosen = prefs.widgetSizes[id]?.toIntOrNull()
+            val heightPx = if (chosen != null) dp(chosen.toFloat()).toInt() else max(info.minHeight, dp(64f).toInt())
             val view = widgetHost.createView(applicationContext, id, info)
             view.updateAppWidgetSize(Bundle(), listOf(SizeF(widthDp, heightPx / density)))
-            widgetBox.addView(
-                view,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, heightPx).apply { topMargin = dp(12f).toInt() },
-            )
+            stack.addView(view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, heightPx).apply { topMargin = dp(12f).toInt() })
+            total += heightPx + dp(12f).toInt()
+        }
+        // Scroll only when several widgets don't fit; one widget is never clipped inside a scroller.
+        val tallest = (0 until stack.childCount).maxOfOrNull { stack.getChildAt(it).layoutParams.height + dp(12f).toInt() } ?: 0
+        val cap = maxOf((resources.displayMetrics.heightPixels * 0.45f).toInt(), tallest)
+        if (total <= cap) {
+            while (stack.childCount > 0) { val v = stack.getChildAt(0); stack.removeViewAt(0); widgetBox.addView(v) }
+        } else {
+            widgetBox.addView(android.widget.ScrollView(this).apply {
+                isVerticalScrollBarEnabled = false
+                isVerticalFadingEdgeEnabled = true; setFadingEdgeLength(dp(16f).toInt())
+                addView(stack)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, cap))
         }
         widgetBox.visibility = if (valid.isEmpty()) View.GONE else View.VISIBLE
         fitHome()
+        if (clockMoving) home.post { applyClockOffset() } // edit mode skips the automatic re-placement
     }
 
     // ---------- backup ----------
@@ -1268,6 +1538,8 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         val ok = resultCode == RESULT_OK
         when (requestCode) {
+            // Declined, or Android stopped showing the prompt after repeated "No": open the system screen only when asked from Settings.
+            REQ_HOME_ROLE -> if (!ok && !isDefaultHome() && settingsOpen) safeStart(Intent(Settings.ACTION_HOME_SETTINGS))
             REQ_BIND -> {
                 val id = pendingWidgetId
                 if (ok) configureOrAdd(id, widgetManager.getAppWidgetInfo(id)) else widgetHost.deleteAppWidgetId(id)
@@ -1284,9 +1556,12 @@ class MainActivity : Activity() {
                     toast("Backup failed")
                 }
             }
+            REQ_WALLPAPER -> if (ok) data?.data?.let { applyPickedWallpaper(it) }
             REQ_IMPORT -> if (ok) data?.data?.let { uri ->
                 try {
                     val text = contentResolver.openInputStream(uri)?.use { it.readBytes().decodeToString() }.orEmpty()
+                    // Remember this phone's iOS widget IDs: still-valid ones survive the restore, the rest are freed.
+                    restoreOldIosWidgets = com.prakhar.calmlauncher.ios.IosLayout.fromJson(prefs.iosLayout)?.widgetIds().orEmpty()
                     prefs.import(text)
                     afterRestore()
                     toast("Settings restored")
@@ -1300,7 +1575,26 @@ class MainActivity : Activity() {
     /** Re-apply everything a restore can change, and drop features whose permission isn't granted here. */
     private fun afterRestore() {
         if (prefs.contactsInSearch && !hasContacts()) prefs.contactsInSearch = false
-        setDots(prefs.notificationDots)
+        // iOS layout: widget IDs are device-specific and apps may differ on this phone.
+        val ios = com.prakhar.calmlauncher.ios.IosLayout.fromJson(prefs.iosLayout)
+        val old = restoreOldIosWidgets
+        restoreOldIosWidgets = emptyList()
+        val alive = old.mapNotNull { id -> widgetManager.getAppWidgetInfo(id)?.provider?.flattenToShortString()?.let { id to it } }.toMap()
+        if (ios != null) {
+            val kept = ios.withWidgetsMatching(alive)
+            val lost = ios.pages.flatMap { it.items }.filterIsInstance<com.prakhar.calmlauncher.ios.WidgetItem>()
+                .filter { it.widgetId !in kept.widgetIds() }
+                .filterNot { it.provider.startsWith("aum:") } // AumVerse's own widgets were removed; nothing to re-add
+                .map { it.provider.substringBefore('/').substringAfterLast('.') }.distinct()
+            prefs.iosLayout = kept.pruned(repo.load().map { it.key }.toSet()).toJson()
+            if (lost.isNotEmpty()) toast("Re-add widgets: ${lost.joinToString()}")
+        }
+        // Free this phone's old iOS widget IDs that the restored layout no longer uses.
+        val stillUsed = com.prakhar.calmlauncher.ios.IosLayout.fromJson(prefs.iosLayout)?.widgetIds().orEmpty().toSet()
+        for (id in old) if (id !in stillUsed) widgetHost.deleteAppWidgetId(id)
+        prefs.widgetStyles = prefs.widgetStyles - old.filter { it !in stillUsed }.toSet()
+        setDots(prefs.notificationDots) // sync the dots service before any reload
+        if (prefs.uiStyle != ui.id || !isMinimal) { recreate(); return } // restored style / iOS layout
         applyStyle()
         refresh()
         updateInfo()
@@ -1327,13 +1621,13 @@ class MainActivity : Activity() {
 
     // ---------- menus ----------
 
-    private fun appMenu(app: AppEntry) {
+    override fun appMenu(app: AppEntry) {
         val favs = prefs.favourites
         val isFav = app.key in favs
         val isHidden = app.key in prefs.hidden
         val isMindful = app.key in prefs.mindful
         val items = arrayOf(
-            if (isFav) "Remove from home" else "Add to home",
+            when { !isMinimal -> "Add to Home Screen"; isFav -> "Remove from home"; else -> "Add to home" },
             if (isHidden) "Unhide" else "Hide from app list",
             if (isMindful) "Turn off pause before opening" else "Pause before opening",
             "App info",
@@ -1341,7 +1635,8 @@ class MainActivity : Activity() {
         )
         menu(app.label, items) { which ->
             when (which) {
-                0 -> if (isFav) setFavourites(favs - app.key)
+                0 -> if (!isMinimal) { if (!ui.addToHome(app)) toast("Already on Home Screen") }
+                     else if (isFav) setFavourites(favs - app.key)
                      else if (favs.size >= MAX_FAVOURITES) toast("Home holds $MAX_FAVOURITES apps. Remove one first.")
                      else setFavourites(favs + app.key)
                 1 -> { prefs.hidden = if (isHidden) prefs.hidden - app.key else prefs.hidden + app.key; refresh() }
@@ -1371,59 +1666,900 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun onOff(b: Boolean) = if (b) "ON" else "OFF"
 
-    private fun settingsMenu() {
-        val opts = listOf<Pair<String, () -> Unit>>(
-            "Grayscale: ${onOff(isGrayscale())}" to { toggleGrayscale() },
-            "Swipe left opens: ${byKey(prefs.swipeLeft)?.label ?: "nothing"}" to {
-                pickApp("Swipe left opens") { prefs.swipeLeft = it }
+    // ---------- movable clock (Minimal) ----------
+
+    private val clockGroup get() = listOf(clockBox, accent, date, info, infoChips)
+    private var clockMoveBar: View? = null
+    private var moveOnBar = false
+    private val clockMoving get() = clockMoveBar != null
+    private var moveDownX = 0f
+    private var moveDownY = 0f
+    private var moveStartX = 0f
+    private var moveStartY = 0f
+
+    /** Visible width of a view (TextViews may be match_parent but only their icon + text show). */
+    private fun contentWidth(v: View): Int = when {
+        v.visibility != View.VISIBLE -> 0
+        v === clockBox -> (0 until (v as ViewGroup).childCount).maxOfOrNull { contentWidth(v.getChildAt(it)) } ?: 0
+        v is TextView && v.layout != null ->
+            ((0 until v.layout.lineCount).maxOfOrNull { v.layout.getLineWidth(it) } ?: 0f).toInt() + v.totalPaddingLeft + v.totalPaddingRight
+        else -> v.width
+    }
+
+    /** Home apps block: widgets (if any) + favourites, moved together. */
+    private val favGroup get() = listOfNotNull(widgetBox.takeIf { it.childCount > 0 && it.visibility == View.VISIBLE }, favBox)
+
+    private fun clockBlockHeight() =
+        (clockGroup.filter { it.visibility == View.VISIBLE }.maxOfOrNull { it.bottom } ?: clockBox.bottom) - clockBox.top
+
+    private fun favLayoutTop() = favGroup.first().top
+
+    private fun innerWidth() = home.width - home.paddingLeft - home.paddingRight
+
+    /** The apps keep clear of the A–Z letters on the right when that bar is on. */
+    private fun favInnerWidth() = innerWidth() - if (prefs.homeAlphaBar) dp(30f).toInt() else 0
+
+    private fun setClockAt(x: Int, top: Int) {
+        val ty = (top - clockBox.top).toFloat()
+        clockGroup.forEach { it.translationX = x.toFloat(); it.translationY = ty }
+    }
+
+    private fun setFavAt(x: Int, top: Int) {
+        val ty = (top - favLayoutTop()).toFloat()
+        // Widgets are full width: they move up/down with the apps but never sideways (that pushed them off-screen).
+        favGroup.forEach { it.translationX = if (it === favBox) x.toFloat() else 0f; it.translationY = ty }
+    }
+
+    /** Put the clock and apps at their saved spots (absolute, so nothing drifts when the layout changes). */
+    private fun applyClockOffset() {
+        if (!isMinimal || home.width == 0) return
+        val d = resources.displayMetrics.density
+        val (ct, ft) = HomePlacement.solve(
+            top = home.paddingTop, bottom = home.height - home.paddingBottom,
+            clockLayoutTop = clockBox.top, clockH = clockBlockHeight(),
+            favLayoutTop = favLayoutTop(), favH = favBox.bottom - favLayoutTop(),
+            gap = dp(12f).toInt(),
+            clockPref = if (prefs.clockTop < 0) -1 else (prefs.clockTop * d).toInt(),
+            favPref = if (prefs.favTop < 0) -1 else (prefs.favTop * d).toInt(),
+        )
+        val clockW = clockGroup.maxOf { contentWidth(it) }
+        val favW = favBox.let { b -> (0 until b.childCount).maxOfOrNull { contentWidth(b.getChildAt(it)) } ?: 0 }
+        setClockAt(HomePlacement.clampX((prefs.clockDx * d).toInt(), innerWidth(), clockW), ct)
+        setFavAt(HomePlacement.clampX((prefs.favX * d).toInt(), favInnerWidth(), favW), ft)
+    }
+
+    /**
+     * Home edit mode (long-press empty space or the clock): drag the clock to move it; a bar offers
+     * Wallpaper, Widgets, Settings, Reset (clock position) and Done. Nothing else reacts to touches meanwhile.
+     */
+    private fun startClockMove() {
+        if (clockMoving) return
+        // The long-press that opened edit mode is still in progress: its lift must not count as a drag
+        // (it used to replay the previous drag's start point and snap the clock/apps back).
+        dragTarget = 0
+        closeLetterPanel()
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p = dp(14f).toInt(); setPadding(p, p, p, p)
+            background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(26f); setColor(Color.rgb(28, 28, 36)) }
+            elevation = dp(8f)
+            isClickable = true
+        }
+        fun action(label: String, icon: Int, onClick: () -> Unit) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER
+            val pv = dp(10f).toInt(); setPadding(0, pv, 0, pv)
+            background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(16f); setColor(Color.argb(26, 255, 255, 255)) }
+            addView(android.widget.ImageView(this@MainActivity).apply {
+                setImageResource(icon); imageTintList = android.content.res.ColorStateList.valueOf(getColor(R.color.text))
+            }, LinearLayout.LayoutParams(dp(22f).toInt(), dp(22f).toInt()))
+            addView(TextView(this@MainActivity).apply {
+                text = label; setTextColor(getColor(R.color.text)); textSize = 12f; setPadding(0, dp(5f).toInt(), 0, 0)
+                gravity = android.view.Gravity.CENTER
+            }, LinearLayout.LayoutParams(-2, -2))
+            setOnClickListener { onClick() }
+        }
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(
+            action("Wallpaper", R.drawable.ic_wallpaper) {
+                menu("Wallpaper", arrayOf("Choose from photos", "Wallpaper & style")) { if (it == 0) pickWallpaperPhoto() else openSystemWallpaperPicker() }
             },
-            "Swipe right opens: ${byKey(prefs.swipeRight)?.label ?: "nothing"}" to {
-                pickApp("Swipe right opens") { prefs.swipeRight = it }
-            },
-            "Double-tap to lock: ${if (LockService.isEnabled) "ON" else "set up"}" to { lockSetup() },
-            "Clock style: ${CLOCK_STYLES[prefs.clockStyle.coerceIn(CLOCK_STYLES.indices)]}" to {
-                menu("Clock style", CLOCK_STYLES) { pickClockStyle(it) }
-            },
-            "Weather city: ${prefs.weatherCity ?: "not set"}" to { askCity() },
-            "App icons: ${ICON_MODES[prefs.iconMode.coerceIn(ICON_MODES.indices)]}" to {
-                menu("App icons", ICON_MODES) { prefs.iconMode = it; applyStyle() }
-            },
-            "Font: ${FONT_NAMES[prefs.font.coerceIn(FONT_NAMES.indices)]}" to {
-                menu("Font", FONT_NAMES) { prefs.font = it; applyStyle() }
-            },
-            "Home apps: size & spacing" to { homeAppsDialog() },
-            "Bottom-left button: ${cornerLabel(leftAction())}" to { pickCorner(left = true) },
-            "Bottom-right button: ${cornerLabel(rightAction())}" to { pickCorner(left = false) },
-            "App list layout: ${when (prefs.drawerGrid) { 0 -> "List"; else -> "Grid (${prefs.drawerGrid} columns)" }}" to {
-                menu("App list layout", arrayOf("List (icon + name)", "Grid · 4 columns", "Grid · 5 columns")) {
-                    prefs.drawerGrid = when (it) { 1 -> 4; 2 -> 5; else -> 0 }
-                    applyListLayout()
+            action("Widgets", R.drawable.ic_widgets) {
+                menu("Widgets", arrayOf("Add widget", "Resize widget", "Remove widget")) {
+                    when (it) { 0 -> addWidget(); 1 -> resizeWidgetMenu(); else -> removeWidgetMenu() }
                 }
             },
-            "App list text size: ${SIZE_NAMES[prefs.textSize.coerceIn(SIZE_NAMES.indices)]}" to {
-                menu("App list text size", SIZE_NAMES) { prefs.textSize = it; applyStyle() }
-            },
-            "Battery on home: ${onOff(prefs.showBattery)}" to { prefs.showBattery = !prefs.showBattery; updateInfo() },
-            "Screen time on home: ${onOff(prefs.showScreenTime)}" to { toggleScreenTime() },
-            "Notification dots: ${onOff(prefs.notificationDots)}" to { setDots(!prefs.notificationDots) },
-            "Contacts in search: ${onOff(prefs.contactsInSearch)}" to { setContacts(!prefs.contactsInSearch) },
-            "Open keyboard with app list: ${onOff(prefs.autoKeyboard)}" to { prefs.autoKeyboard = !prefs.autoKeyboard },
-            "Add widget" to { addWidget() },
-            "Remove widget" to { removeWidgetMenu() },
-            "Hidden apps" to { hiddenAppsMenu() },
-            "Back up settings" to { exportSettings() },
-            "Restore settings" to { importSettings() },
-            "Change default home app" to { safeStart(Intent(Settings.ACTION_HOME_SETTINGS)) },
-        )
-        menu("AumVerse Launcher", opts.map { it.first }.toTypedArray()) { opts[it].second() }
+            action("Settings", R.drawable.ic_settings) { endClockMove(); openSettings() },
+        ).forEachIndexed { i, v ->
+            actions.addView(v, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i > 0) leftMargin = dp(8f).toInt() })
+        }
+        bar.addView(actions, LinearLayout.LayoutParams(-1, -2))
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(dp(6f).toInt(), dp(12f).toInt(), 0, 0)
+        }
+        row.addView(TextView(this).apply { text = "Drag the clock or your apps"; setTextColor(getColor(R.color.card_sub)); textSize = 13f },
+            LinearLayout.LayoutParams(0, -2, 1f))
+        fun btn(t: String, primary: Boolean, onClick: () -> Unit) = TextView(this).apply {
+            text = t; textSize = 14f; setTextColor(if (primary) Color.BLACK else getColor(R.color.text))
+            val ph = dp(16f).toInt(); val pv = dp(8f).toInt(); setPadding(ph, pv, ph, pv)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(18f); setColor(if (primary) getColor(R.color.accent) else Color.argb(40, 255, 255, 255))
+            }
+            setOnClickListener { onClick() }
+        }
+        row.addView(btn("Reset", false) {
+            prefs.clockDx = 0; prefs.clockTop = -1; prefs.favX = 0; prefs.favTop = -1; applyClockOffset()
+        },
+            LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8f).toInt() })
+        row.addView(btn("Done", true) { endClockMove() })
+        bar.addView(row, LinearLayout.LayoutParams(-1, -2))
+        (root as FrameLayout).addView(bar, FrameLayout.LayoutParams(-1, -2, android.view.Gravity.BOTTOM).apply {
+            val m = dp(16f).toInt(); leftMargin = m; rightMargin = m; bottomMargin = dp(24f).toInt()
+        })
+        clockMoveBar = bar
+        btnLeft.visibility = View.GONE; btnRight.visibility = View.GONE
+        homeAlpha.visibility = View.GONE
+        (clockGroup + favGroup).forEach { it.animate().alpha(0.75f).setDuration(150).start() }
+        home.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
     }
+
+    private fun endClockMove() {
+        val bar = clockMoveBar ?: return
+        dragTarget = 0
+        clockMoveBar = null
+        (root as FrameLayout).removeView(bar)
+        (clockGroup + favGroup).forEach { it.animate().cancel(); it.alpha = 1f }
+        applyCornerButtons(); applyHomeAlpha()
+        home.post { applyClockOffset() } // anything that changed size during editing lands in the right place
+    }
+
+    /** 0 = nothing, 1 = clock block, 2 = home apps block. */
+    private var dragTarget = 0
+
+    private fun hitBlock(views: List<View>, ev: MotionEvent, widthOf: (View) -> Int): Boolean {
+        val slop = dp(16f).toInt()
+        return views.any { v ->
+            if (v.visibility != View.VISIBLE) return@any false
+            val loc = IntArray(2); v.getLocationOnScreen(loc) // includes translation
+            ev.rawX >= loc[0] - slop && ev.rawX <= loc[0] + widthOf(v) + slop && ev.rawY >= loc[1] - slop && ev.rawY <= loc[1] + v.height + slop
+        }
+    }
+
+    private fun handleClockDrag(ev: MotionEvent) {
+        val d = resources.displayMetrics.density
+        val gap = dp(12f).toInt()
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                dragTarget = when {
+                    hitBlock(clockGroup, ev) { if (it === clockBox) contentWidth(it) else it.width } -> 1
+                    hitBlock(favGroup, ev) { v -> if (v === favBox) (0 until favBox.childCount).maxOfOrNull { contentWidth(favBox.getChildAt(it)) } ?: 0 else v.width } -> 2
+                    else -> 0
+                }
+                moveDownX = ev.rawX; moveDownY = ev.rawY
+                if (dragTarget == 1) { moveStartX = clockBox.translationX; moveStartY = clockBox.top + clockBox.translationY }
+                if (dragTarget == 2) { moveStartX = favBox.translationX; moveStartY = favLayoutTop() + favBox.translationY }
+            }
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
+                if (dragTarget == 0) return
+                val clockTopNow = (clockBox.top + clockBox.translationY).toInt()
+                val favTopNow = (favLayoutTop() + favBox.translationY).toInt()
+                val x = (moveStartX + ev.rawX - moveDownX).toInt()
+                val y = (moveStartY + ev.rawY - moveDownY).toInt()
+                if (dragTarget == 1) {
+                    // The clock stops at the top of home and just above the apps.
+                    val top = y.coerceIn(home.paddingTop, maxOf(home.paddingTop, favTopNow - gap - clockBlockHeight()))
+                    val cx = HomePlacement.clampX(x, innerWidth(), clockGroup.maxOf { contentWidth(it) })
+                    setClockAt(cx, top)
+                    if (ev.actionMasked == MotionEvent.ACTION_UP) { prefs.clockDx = Math.round(cx / d); prefs.clockTop = Math.round(top / d) }
+                } else {
+                    // The apps stop just under the clock and at the bottom of home.
+                    val favH = favBox.bottom - favLayoutTop()
+                    val maxTop = home.height - home.paddingBottom - favH
+                    val minTop = clockTopNow + clockBlockHeight() + gap
+                    val top = if (minTop <= maxTop) y.coerceIn(minTop, maxTop) else maxTop
+                    val favW = (0 until favBox.childCount).maxOfOrNull { contentWidth(favBox.getChildAt(it)) } ?: 0
+                    val fx = HomePlacement.clampX(x, favInnerWidth(), favW)
+                    setFavAt(fx, top)
+                    if (ev.actionMasked == MotionEvent.ACTION_UP) { prefs.favX = Math.round(fx / d); prefs.favTop = Math.round(top / d) }
+                }
+            }
+        }
+    }
+
+    // ---------- home A–Z bar (Niagara-style) ----------
+
+    private fun letterOf(label: String): String {
+        val c = label.firstOrNull()?.uppercaseChar() ?: '#'
+        return if (c.isLetter()) c.toString() else "#"
+    }
+
+    /** Shown only in Minimal, when enabled, and while the app list is closed. */
+    /**
+     * App list has two modes: browsing (floating search button, no bar — the list gets the full height) and
+     * searching (bar in the header + keyboard). They never show together.
+     */
+    private fun setSearchBar(show: Boolean) {
+        if (show) {
+            search.visibility = View.VISIBLE
+            showSearchFab(false)
+        } else {
+            // Park focus on the container: clearFocus() would hand it to the list, which then jumps to the end.
+            drawer.requestFocus()
+            search.visibility = View.GONE
+            showSearchFab(true)
+        }
+    }
+
+    /** Floating button tapped (or list opened with auto-keyboard): bar appears, keyboard opens, button goes. */
+    private fun startSearch() {
+        setSearchBar(true)
+        search.requestFocus()
+        // The keyboard takes a moment to come up; don't treat "not up yet" as "closed" meanwhile.
+        imeOpeningUntil = android.os.SystemClock.uptimeMillis() + 800
+        window.insetsController?.show(WindowInsets.Type.ime())
+        search.postDelayed({
+            if (drawerOpen && window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) != true) onKeyboardChanged(false)
+        }, 850)
+    }
+
+    private var imeOpeningUntil = 0L
+
+    /** Keyboard closed with nothing typed → back to browsing; with a query, keep the bar so results stay. */
+    private fun onKeyboardChanged(imeVisible: Boolean) {
+        if (imeVisible) { imeOpeningUntil = 0L; if (search.visibility != View.VISIBLE) setSearchBar(true) else showSearchFab(false); return }
+        if (android.os.SystemClock.uptimeMillis() < imeOpeningUntil) return
+        if (search.text.isNullOrEmpty()) setSearchBar(false) else showSearchFab(false)
+    }
+
+    /** Fade the floating search button in/out. */
+    private fun showSearchFab(show: Boolean) {
+        if (!Motion.on) { searchFab.animate().cancel(); searchFab.alpha = 1f; searchFab.scaleX = 1f; searchFab.scaleY = 1f; searchFab.visibility = if (show) View.VISIBLE else View.GONE; return }
+        val target = if (show) 1f else 0f
+        if (show && searchFab.visibility != View.VISIBLE) {
+            searchFab.alpha = 0f; searchFab.scaleX = 0.8f; searchFab.scaleY = 0.8f; searchFab.visibility = View.VISIBLE
+        }
+        if (!show && searchFab.visibility != View.VISIBLE) return
+        searchFab.animate().cancel()
+        searchFab.animate().alpha(target).scaleX(if (show) 1f else 0.8f).scaleY(if (show) 1f else 0.8f).setDuration(if (show) 180 else 120)
+            .withEndAction { if (!show) searchFab.visibility = View.GONE }.start()
+    }
+
+    private fun recentApps(): List<AppEntry> {
+        if (!prefs.showRecents) return emptyList()
+        val keys = Recents.visible(prefs.recentApps, apps.map { it.key }.toSet(), prefs.hidden, RECENT_SHOWN)
+        return keys.mapNotNull { byKey(it) }
+    }
+
+    /** Empty space above the first row: big while browsing (reachability), small for search results. */
+    private fun applyListTopSpace() {
+        // A Recent strip fills the top itself, so no extra space then; otherwise start low for thumb reach.
+        val browsing = search.text.isNullOrEmpty()
+        val top = if (browsing && recentApps().isEmpty()) (list.height * 0.34f).toInt() else dp(8f).toInt()
+        if (list.paddingTop != top) list.setPadding(list.paddingLeft, top, list.paddingRight, list.paddingBottom)
+    }
+
+    private fun blurSupported() = getSystemService(WindowManager::class.java).isCrossWindowBlurEnabled
+
+    private fun applyHomeAlpha() {
+        val hidden = prefs.hidden
+        homeAlpha.letters = apps.filter { it.key !in hidden }.map { letterOf(it.label) }.distinct()
+        homeAlpha.visibility = if (isMinimal && prefs.homeAlphaBar && !drawerOpen && !clockMoving) View.VISIBLE else View.GONE
+        // Keep Android's edge-back gesture from stealing drags on the bar (system caps this at 200dp).
+        homeAlpha.post {
+            // Protect the letters (centre of the compact column) from the edge-back swipe; Android caps this at 200dp.
+            val strip = dp(40f).toInt()
+            val h = homeAlpha.height
+            val mid = ((homeAlpha.indexTop + h) / 2f).toInt()
+            val half = dp(100f).toInt()
+            homeAlpha.systemGestureExclusionRects = listOf(android.graphics.Rect(homeAlpha.width - strip, (mid - half).coerceAtLeast(0), homeAlpha.width, (mid + half).coerceAtMost(h)))
+        }
+    }
+
+    /** Panel of one letter's apps next to the finger; stays after release until an app is tapped or it's dismissed. */
+    private fun homeAlphaIndexTopOnScreen(): Float {
+        val loc = IntArray(2); homeAlpha.getLocationOnScreen(loc)
+        return loc[1] + homeAlpha.indexTop
+    }
+
+    /** Letter being browsed from the home A–Z bar (opened in the app list on release). */
+    private var letterPanelLetter: String? = null
+
+    /**
+     * Niagara-style: while dragging the home A–Z bar, home fades out and that letter's apps appear in the
+     * app-list style (letter header + icon/name rows) a third of the way down. Releasing opens the app list there.
+     */
+    private fun showLetterPanel(letter: String) {
+        val hidden = prefs.hidden
+        val list = apps.filter { it.key !in hidden && letterOf(it.label) == letter }
+        if (list.isEmpty()) return
+        letterPanelLetter = letter
+        val rootFl = root as FrameLayout
+        val scrim = (letterPanel as? FrameLayout) ?: FrameLayout(this).apply {
+            isClickable = true
+            letterCover = when {
+                !prefs.minimalWallpaper -> Color.BLACK
+                homeOnLight() -> Color.argb(205, 0, 0, 0)
+                else -> Color.argb(110, 0, 0, 0)
+            }
+            setOnClickListener { closeLetterPanel() }
+            rootFl.addView(this, rootFl.indexOfChild(homeAlpha), FrameLayout.LayoutParams(-1, -1)) // under the bar, so dragging continues
+            letterPanel = this
+            applyRootCover()
+            homeAlpha.setOnLight(false) // the browse layer is dark
+            // Home steps aside while browsing by letter.
+            listOf<View>(home, btnLeft, btnRight).forEach { v -> v.animate().cancel(); v.animate().alpha(0f).setDuration(140).start() }
+        }
+        scrim.removeAllViews()
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val sp = LIST_SIZES[prefs.textSize.coerceIn(LIST_SIZES.indices)]
+        col.addView(TextView(this).apply {
+            text = letter; setTextColor(getColor(R.color.accent)); textSize = 15f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            setPadding(0, 0, 0, dp(8f).toInt())
+        })
+        val cols = prefs.drawerGrid
+        if (cols > 0) {
+            // Same look as the app list's grid: icon tiles with a short name underneath.
+            list.take(cols * 3).chunked(cols).forEach { rowApps ->
+                val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6f).toInt(), 0, dp(6f).toInt()) }
+                for (i in 0 until cols) {
+                    val app = rowApps.getOrNull(i)
+                    r.addView(LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL; gravity = android.view.Gravity.CENTER_HORIZONTAL
+                        if (app != null) {
+                            addView(android.widget.ImageView(this@MainActivity).apply {
+                                setImageDrawable(if (prefs.iconMode == 1) icons.get(app) else icons.getOriginal(app))
+                            }, LinearLayout.LayoutParams(dp(52f).toInt(), dp(52f).toInt()))
+                            addView(TextView(this@MainActivity).apply {
+                                text = app.label; setTextColor(getColor(R.color.text)); textSize = 12f; typeface = family()
+                                isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END; gravity = android.view.Gravity.CENTER
+                                setPadding(0, dp(6f).toInt(), 0, 0)
+                            }, LinearLayout.LayoutParams(-1, -2))
+                        }
+                    }, LinearLayout.LayoutParams(0, -2, 1f))
+                }
+                col.addView(r, LinearLayout.LayoutParams(-1, -2))
+            }
+        } else list.take(9).forEach { app ->
+            col.addView(TextView(this).apply {
+                text = app.label
+                setTextColor(getColor(R.color.text)); textSize = sp; typeface = family(); isSingleLine = true
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(0, dp(11f).toInt(), 0, dp(11f).toInt())
+                setIcon(this, app, sp)
+            })
+        }
+        val shown = if (cols > 0) cols * 3 else 9
+        if (list.size > shown) col.addView(TextView(this).apply {
+            text = "+${list.size - shown} more"; setTextColor(getColor(R.color.muted)); textSize = 13f
+            setPadding(0, dp(6f).toInt(), 0, 0)
+        })
+        // Same spot the app list puts a section: a third of the way down (clamped so it never runs off screen).
+        val w = (rootFl.width - dp(if (cols > 0) 100f else 130f)).toInt().coerceAtLeast(dp(160f).toInt())
+        col.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        val avail = rootFl.height - rootFl.paddingTop - rootFl.paddingBottom
+        val top = (avail * 0.34f).toInt().coerceAtMost((avail - col.measuredHeight - dp(24f).toInt()).coerceAtLeast(dp(24f).toInt()))
+        scrim.addView(col, FrameLayout.LayoutParams(w, -2).apply { leftMargin = dp(28f).toInt(); topMargin = top })
+    }
+
+    private fun closeLetterPanel() {
+        val p = letterPanel ?: return
+        letterPanel = null
+        letterPanelLetter = null
+        (root as FrameLayout).removeView(p)
+        applyRootCover()
+        homeAlpha.setOnLight(homeOnLight())
+        listOf<View>(home, btnLeft, btnRight).forEach { v -> v.animate().cancel(); v.alpha = 1f }
+    }
+
+    /** Finger lifted from the home A–Z bar: continue in the full app list at that letter. */
+    private fun openListAtLetter(letter: String) {
+        closeLetterPanel()
+        openDrawer(searchMode = false)
+        list.post {
+            val idx = alphabet.letters.indexOf(letter)
+            if (idx >= 0) list.setSelection(adapter.getPositionForSection(idx))
+        }
+    }
+
+    private fun openFocus() = safeStart(Intent(this, FocusActivity::class.java))
+
+    // ---------- settings screen ----------
+
+    private var settingsScreen: SettingsScreen? = null
+    private val settingsOpen get() = settingsScreen != null
+
+    override fun openSettings() {
+        if (settingsScreen != null) { settingsScreen?.refresh(); return }
+        closeDrawer()
+        val screen = SettingsScreen(this, { ui.id }, { switchStyle(it) }, { settingsRows() }, { closeSettings() })
+        (root as FrameLayout).addView(screen.root, FrameLayout.LayoutParams(-1, -1))
+        settingsScreen = screen
+        applyRootCover()
+    }
+
+    override fun closeSettings() {
+        val s = settingsScreen ?: return
+        settingsScreen = null
+        (root as FrameLayout).removeView(s.root)
+        applyRootCover()
+    }
+
+    private fun refreshSettings() = settingsScreen?.refresh()
+
+    /** Pick from a list, then refresh the settings page so the new value shows. */
+    private fun choose(title: String, items: Array<String>, onPick: (Int) -> Unit) = menu(title, items) { onPick(it); refreshSettings() }
+
+    /**
+     * Main settings page: a short list of categories. Minimal provides "Home screen" and "Gestures & buttons";
+     * another UI's flat rows are wrapped into its own "Home screen" page.
+     */
+    private fun settingsRows(): List<SettingRow> {
+        val uiRows = ui.settingsRows()
+        val uiPages = if (uiRows.any { it is SettingRow.Page }) uiRows.filterIsInstance<SettingRow.Page>()
+        else listOf(SettingRow.Page("Home screen", "Icons, dock, App Library, wallpaper", R.drawable.ic_widgets) { ui.settingsRows() })
+        val general = generalSettingsPages()
+        // Order: Home screen, Wallpaper, App list, (UI extras e.g. Gestures), Focus mode, Privacy, Backup & about.
+        return listOf(uiPages.first()) + general.take(2) + uiPages.drop(1) + general.drop(2)
+    }
+
+    private fun iconSizeRow() = SettingRow.Slider("App icon size", 70, 160, prefs.iconSize, "%") { prefs.iconSize = it; applyStyle() }
+
+    /** Settings that only make sense in the Minimal UI. */
+    private fun minimalSettingsRows(): List<SettingRow> = listOf(
+        SettingRow.Page("Home screen", "Clock, home apps, widgets", R.drawable.ic_widgets) {
+            listOf(
+                SettingRow.Section("Clock"),
+                SettingRow.Nav("Clock style", CLOCK_STYLES[prefs.clockStyle.coerceIn(CLOCK_STYLES.indices)]) { closeSettings(); clockStyleSheet() },
+                SettingRow.Nav("Clock colour", ClockTheme.NAMES[prefs.clockColor.coerceIn(ClockTheme.NAMES.indices)]) { closeSettings(); clockStyleSheet() },
+                SettingRow.Toggle("Battery on home", "Battery % under the clock", prefs.showBattery) { prefs.showBattery = it; updateInfo() },
+                SettingRow.Toggle("Screen time on home", "Today's total screen time", prefs.showScreenTime) { if (it != prefs.showScreenTime) toggleScreenTime() },
+                SettingRow.Nav("Weather city", prefs.weatherCity ?: "Not set") { askCity() },
+                SettingRow.Section("Home apps"),
+                SettingRow.Nav("Size & spacing", "Adjust with a live preview on home") { closeSettings(); homeAppsDialog() },
+                iconSizeRow(),
+                SettingRow.Nav("App icons", ICON_MODES[prefs.iconMode.coerceIn(ICON_MODES.indices)]) { choose("App icons", ICON_MODES) { prefs.iconMode = it; applyStyle() } },
+                SettingRow.Nav("Font", FONT_NAMES[prefs.font.coerceIn(FONT_NAMES.indices)]) { choose("Font", FONT_NAMES) { prefs.font = it; applyStyle() } },
+                SettingRow.Toggle("A–Z bar on home", "Drag a letter on the right edge to see its apps", prefs.homeAlphaBar) { prefs.homeAlphaBar = it; applyHomeAlpha() },
+                SettingRow.Section("Layout"),
+                SettingRow.Nav("Edit home", "Move the clock and your apps · or long-press home") { closeSettings(); startClockMove() },
+                SettingRow.Section("Widgets"),
+                SettingRow.Action("Add widget") { addWidget() },
+                SettingRow.Action("Resize widget") { resizeWidgetMenu() },
+                SettingRow.Action("Remove widget") { removeWidgetMenu() },
+            )
+        },
+        SettingRow.Page("Gestures & buttons", "Bottom buttons, swipe left/right", R.drawable.ic_action_center) {
+            listOf(
+                SettingRow.Section("Bottom buttons"),
+                SettingRow.Nav("Bottom-left button", cornerLabel(leftAction())) { pickCorner(left = true) },
+                SettingRow.Nav("Bottom-right button", cornerLabel(rightAction())) { pickCorner(left = false) },
+                SettingRow.Section("Swipes"),
+                SettingRow.Nav("Swipe up opens", if (prefs.homeSwipeUp == 1) "Search" else "App list") {
+                    choose("Swipe up opens", arrayOf("App list", "Search")) { prefs.homeSwipeUp = it }
+                },
+                SettingRow.Nav("Swipe left opens", shownByKey(prefs.swipeLeft)?.label ?: "Nothing") { pickApp("Swipe left opens") { prefs.swipeLeft = it; refreshSettings() } },
+                SettingRow.Nav("Swipe right opens", shownByKey(prefs.swipeRight)?.label ?: "Nothing") { pickApp("Swipe right opens") { prefs.swipeRight = it; refreshSettings() } },
+            )
+        },
+    )
+
+    /** Settings pages that apply whichever UI is active. */
+    private fun generalSettingsPages(): List<SettingRow.Page> = listOf(
+        SettingRow.Page("Wallpaper", "Photos, wallpaper picker, dimming", R.drawable.ic_wallpaper) {
+            (if (isMinimal) listOf<SettingRow>(
+                SettingRow.Section("Background"),
+                SettingRow.Toggle("Show wallpaper", "Off = pure black (saves the most battery on OLED)", prefs.minimalWallpaper) {
+                    prefs.minimalWallpaper = it; applyWallpaperFor(ui); refreshSettings()
+                },
+            ) + (if (prefs.minimalWallpaper) listOf<SettingRow>(
+                SettingRow.Slider("Wallpaper dimming", 0, 90, prefs.minimalWallpaperDim, "%") { prefs.minimalWallpaperDim = it; applyWallpaperFor(ui) },
+            ) else emptyList()) else emptyList()) + listOf(
+                SettingRow.Section("Change wallpaper"),
+                SettingRow.Nav("Choose from photos", "Any picture from your gallery") { pickWallpaperPhoto() },
+                SettingRow.Nav("Wallpaper & style", "Your phone's wallpaper picker, incl. live wallpapers") { openSystemWallpaperPicker() },
+            )
+        },
+        SettingRow.Page("App list", "Layout, icons, recents, search", R.drawable.ic_search) {
+            listOf(
+                SettingRow.Section("Layout"),
+                SettingRow.Nav("Layout", when (prefs.drawerGrid) { 0 -> "List"; else -> "Grid · ${prefs.drawerGrid} columns" }) {
+                    choose("App list layout", arrayOf("List (icon + name)", "Grid · 4 columns", "Grid · 5 columns")) {
+                        prefs.drawerGrid = when (it) { 1 -> 4; 2 -> 5; else -> 0 }
+                        applyListLayout()
+                    }
+                },
+                SettingRow.Nav("Text size", SIZE_NAMES[prefs.textSize.coerceIn(SIZE_NAMES.indices)]) { choose("App list text size", SIZE_NAMES) { prefs.textSize = it; applyStyle() } },
+                iconSizeRow(),
+                SettingRow.Toggle("Recent apps", "Your last opened apps at the top of the list", prefs.showRecents) { prefs.showRecents = it; adapter.reload() },
+                SettingRow.Section("Search"),
+                SettingRow.Toggle("Contacts in search", "Find people while searching apps", prefs.contactsInSearch) { setContacts(it) },
+                SettingRow.Toggle("Open keyboard with app list", null, prefs.autoKeyboard) { prefs.autoKeyboard = it },
+            )
+        },
+        SettingRow.Page("Focus mode", "Clock, calendar, timer, music", R.drawable.ic_focus) {
+            listOf(
+                SettingRow.Section("Focus mode"),
+                SettingRow.Action("Open Focus mode") { closeSettings(); openFocus() },
+                SettingRow.Toggle("Keep screen on always", if (prefs.focusAlwaysOn) "Stays on until you tap Exit" else "Stays on only while charging", prefs.focusAlwaysOn) { prefs.focusAlwaysOn = it },
+                SettingRow.Toggle("Strict lock", "Also blocks Recents (Android app pinning; it asks to confirm each time)", prefs.focusStrictLock) { prefs.focusStrictLock = it },
+            )
+        },
+        SettingRow.Page("Privacy", "Hidden apps, dots, grayscale, lock", R.drawable.ic_lock) {
+            listOf(
+                SettingRow.Section("Privacy & focus"),
+                // No count shown: nothing on screen should hint that apps are hidden.
+                SettingRow.Nav("Hidden apps", "Locked with your PIN") { HiddenLock.unlock(this, prefs) { hiddenAppsSheet() } },
+                SettingRow.Nav("Hidden apps PIN", if (prefs.hiddenPin == null) "Not set" else "Change (needs your screen lock)") {
+                    HiddenLock.changePin(this, prefs) { refreshSettings() }
+                },
+                SettingRow.Toggle("Notification dots", "Show a dot on apps with notifications", prefs.notificationDots) { setDots(it) },
+                SettingRow.Toggle("Grayscale", "Make the whole screen black & white", isGrayscale()) { if (it != isGrayscale()) toggleGrayscale() },
+                SettingRow.Nav("Double-tap to lock", if (LockService.isEnabled) "On" else "Needs setup") { lockSetup() },
+            )
+        },
+        SettingRow.Page("System", "Animations, backup, default home app", R.drawable.ic_settings) {
+            listOf(
+                SettingRow.Section("Performance"),
+                SettingRow.Toggle("Animations", if (prefs.animations) "Smooth transitions and gestures" else "Off: instant changes, saves battery", prefs.animations) {
+                    prefs.animations = it; Motion.userEnabled = it; refreshSettings()
+                },
+                SettingRow.Section("Backup"),
+                SettingRow.Action("Back up settings") { exportSettings() },
+                SettingRow.Action("Restore settings") { importSettings() },
+                SettingRow.Section("System"),
+                SettingRow.Nav("Default home app", if (isDefaultHome()) "AumVerse is your home app" else "Not set · tap to make AumVerse your home app") {
+                    if (isDefaultHome()) safeStart(Intent(Settings.ACTION_HOME_SETTINGS)) else requestDefaultHome()
+                },
+                SettingRow.Nav("About", "AumVerse Launcher ${try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "" }}") {},
+            )
+        },
+    )
+
+    /** Old entry point name kept for the many callers (long-press home/clock, search row). */
+    private fun settingsMenu() = openSettings()
+
+    /** Swap the home UI in place (instant, no restart). HOME component and window type never change. */
+    private fun switchStyle(id: String) {
+        if (id == ui.id) return
+        val next: HomeUi = if (id == "ios") IosUiFactory.create(this) else minimalUi
+        if (resumed) ui.onPause()
+        ui.onStop()
+        ui.detach()
+        prefs.uiStyle = next.id
+        ui = next
+        applyWallpaperFor(next)
+        next.attach(uiContainer)
+        next.onStart()
+        if (resumed) next.onResume()
+    }
+
+    /** The window always shows the wallpaper; Minimal covers it with pure black (OLED: black pixels are off). */
+    private fun applyWallpaperFor(next: HomeUi) {
+        applyRootCover(next.id); applyClockColor()
+        if (next.id == "minimal" && ::favBox.isInitialized) { renderFavourites(); restyleInfo() } // names + chips follow the wallpaper
+    }
+
+    // ---------- clock colour ----------
+
+    /** Last known wallpaper colour (refreshed when the wallpaper changes). */
+    private var wallRgb: Int? = null
+    private var wallRgbLoaded = false
+
+    private fun wallpaperRgb(): Int? {
+        if (!wallRgbLoaded) {
+            wallRgb = try {
+                android.app.WallpaperManager.getInstance(this).getWallpaperColors(android.app.WallpaperManager.FLAG_SYSTEM)?.primaryColor?.toArgb()
+            } catch (e: Exception) { null }
+            wallRgbLoaded = true
+        }
+        return wallRgb
+    }
+
+    /** Minimal home shows a wallpaper that is still light after dimming → dark text needed. */
+    private fun homeOnLight(): Boolean =
+        isMinimal && prefs.minimalWallpaper && ClockTheme.darkTextFor(wallpaperRgb(), prefs.minimalWallpaperDim)
+
+    /**
+     * One surface colour for small things on home (info chips, bottom buttons), adapted to what's behind:
+     * faint light on pure black, translucent dark on a wallpaper, near-solid dark on a light wallpaper.
+     */
+    private fun homeSurface(): Int = when {
+        homeOnLight() -> Color.argb(205, 18, 18, 22)
+        prefs.minimalWallpaper -> Color.argb(120, 0, 0, 0)
+        else -> Color.argb(30, 255, 255, 255)
+    }
+
+    /** Bottom buttons use the shared surface; "on" (torch, DND) keeps its light fill. */
+    private fun styleCornerButtons() {
+        val surface = homeSurface()
+        val pressed = over(Color.argb(40, 255, 255, 255), surface)
+        fun oval(c: Int) = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(c) }
+        for (b in listOf(btnLeft, btnRight)) {
+            b.background = android.graphics.drawable.StateListDrawable().apply {
+                // "On": near-white on dark backgrounds; gold on a light wallpaper, where white would vanish.
+                addState(intArrayOf(android.R.attr.state_activated), oval(if (homeOnLight()) getColor(R.color.accent) else Color.parseColor("#F2F2F5")))
+                addState(intArrayOf(android.R.attr.state_pressed), oval(pressed))
+                addState(intArrayOf(), oval(surface))
+            }
+        }
+    }
+
+    /** Home app names etc.: always the readable contrast colour for the wallpaper (the clock may use a chosen colour). */
+    private fun homeText(): Int = if (homeOnLight()) ClockTheme.AUTO_DARK else getColor(R.color.text)
+
+    /** The colour the clock should use: the chosen one, or Auto = readable on the (dimmed) wallpaper. */
+    private fun clockPrimary(): Int {
+        val i = prefs.clockColor.coerceIn(ClockTheme.NAMES.indices)
+        if (i != 0) return ClockTheme.COLORS[i]
+        return if (homeOnLight()) ClockTheme.AUTO_DARK else ClockTheme.AUTO_LIGHT
+    }
+
+    /** Recolour the clock styles that draw straight on the wallpaper (tile/card styles keep their own look). */
+    private fun applyClockColor() {
+        val p = clockPrimary()
+        val sec = ClockTheme.secondary(p)
+        clockHour.setTextColor(p); clockClassic.setTextColor(p); clockWords.setTextColor(p)
+        clockMin.setTextColor(sec)
+        minimalHour.setTextColor((p and 0xFFFFFF) or (0x48 shl 24)) // the big "ghost" hour behind the minutes
+        minimalMin.setTextColor(p)
+        circleTime.setTextColor(p); circleDate.setTextColor(sec); circleBattery.setTextColor(sec)
+        dotFace.color = p
+        lcdFace.color = p
+        homeAlpha.setOnLight(homeOnLight())
+        styleCornerButtons()
+        hint.setTextColor(if (homeOnLight()) ClockTheme.AUTO_DARK else getColor(R.color.muted))
+        val onWall = prefs.minimalWallpaper
+        date.setTextColor(if (onWall) p else if (prefs.clockColor == 0) getColor(R.color.muted) else sec)
+        // A soft shadow behind light text on a wallpaper (dark text on a light wallpaper doesn't need one).
+        val light = ClockTheme.luminance(p and 0xFFFFFF) > 0.4f
+        val shadow = onWall && light
+        listOf<TextView>(date, clockHour, clockMin, clockClassic, clockWords, minimalMin).forEach {
+            if (shadow) it.setShadowLayer(dp(4f), 0f, dp(1f), Color.argb(150, 0, 0, 0)) else it.setShadowLayer(0f, 0f, 0f, 0)
+        }
+    }
+
+    private val wallpaperColorsListener = android.app.WallpaperManager.OnColorsChangedListener { _, which ->
+        if (which and android.app.WallpaperManager.FLAG_SYSTEM != 0) runOnUiThread {
+            wallRgbLoaded = false
+            applyClockColor(); applyRootCover(); renderFavourites()
+            if (isMinimal) restyleInfo() // chips share the bottom buttons' surface colour
+        }
+    }
+
+    /** Home's own background (behind everything, including the status/nav bar strips). */
+    private fun rootBase(uiId: String): Int = when {
+        uiId != "minimal" -> Color.TRANSPARENT
+        prefs.minimalWallpaper -> Color.argb(prefs.minimalWallpaperDim.coerceIn(0, 95) * 255 / 100, 0, 0, 0)
+        else -> Color.BLACK
+    }
+
+    /** Colour of whatever full-screen layer is open (app list, settings, letter browse), or null. */
+    private var drawerCover = Color.TRANSPARENT
+    /** Full-screen layer from the active UI (e.g. iOS search), see [Shell.setCover]. */
+    private var uiCover: Int? = null
+    private var imeListener: ((Int) -> Unit)? = null
+
+    override fun setCover(color: Int?) { uiCover = color; applyRootCover() }
+    override fun setImeListener(listener: ((Int) -> Unit)?) { imeListener = listener }
+    override fun hiddenChanged() = refresh()
+    private var letterCover = Color.TRANSPARENT
+
+    /**
+     * Overlays live inside the system-bar padding, so their own background can't reach the status/nav bar strips.
+     * Paint their colour on the root instead (it spans the whole window): no undimmed "safe area" bands.
+     */
+    private fun applyRootCover(uiId: String = ui.id) {
+        val base = rootBase(uiId)
+        val cover: Int? = when {
+            settingsOpen -> SettingsScreen.BG
+            letterPanel != null -> letterCover
+            drawerOpen -> drawerCover
+            else -> uiCover
+        }
+        root.setBackgroundColor(if (cover == null) base else over(cover, base))
+        // Dark status/nav bar icons on a light home; light icons whenever a dark layer covers it.
+        val lightBars = cover == null && uiId == "minimal" && prefs.minimalWallpaper &&
+            ClockTheme.darkTextFor(wallpaperRgb(), prefs.minimalWallpaperDim)
+        val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        window.insetsController?.setSystemBarsAppearance(if (lightBars) mask else 0, mask)
+    }
+
+    /** Alpha-composite [top] over [bottom]. */
+    private fun over(top: Int, bottom: Int): Int {
+        val at = Color.alpha(top) / 255f; val ab = Color.alpha(bottom) / 255f
+        val ao = at + ab * (1 - at)
+        if (ao <= 0f) return Color.TRANSPARENT
+        fun ch(t: Int, b: Int) = ((t * at + b * ab * (1 - at)) / ao).toInt().coerceIn(0, 255)
+        return Color.argb((ao * 255).toInt(), ch(Color.red(top), Color.red(bottom)), ch(Color.green(top), Color.green(bottom)), ch(Color.blue(top), Color.blue(bottom)))
+    }
+
+    // ---------- wallpaper ----------
+
+    private var pendingWallpaper: android.net.Uri? = null
+
+    /** Pick any photo (no storage permission needed: the Photo Picker grants just this one image). */
+    private fun pickWallpaperPhoto() {
+        @Suppress("DEPRECATION")
+        startActivityForResult(
+            Intent(android.provider.MediaStore.ACTION_PICK_IMAGES).setType("image/*"), // system Photo Picker: photos only, no permission
+            REQ_WALLPAPER,
+        )
+    }
+
+    private fun applyPickedWallpaper(uri: android.net.Uri) {
+        pendingWallpaper = uri
+        menu("Set wallpaper on", arrayOf("Home screen", "Lock screen", "Home and lock screens")) { which ->
+            val target = pendingWallpaper ?: return@menu
+            pendingWallpaper = null
+            val flags = when (which) {
+                0 -> android.app.WallpaperManager.FLAG_SYSTEM
+                1 -> android.app.WallpaperManager.FLAG_LOCK
+                else -> android.app.WallpaperManager.FLAG_SYSTEM or android.app.WallpaperManager.FLAG_LOCK
+            }
+            toast("Setting wallpaper…")
+            Thread {
+                val ok = try {
+                    contentResolver.openInputStream(target)?.use {
+                        android.app.WallpaperManager.getInstance(this).setStream(it, null, true, flags)
+                    } != null
+                } catch (e: Exception) {
+                    false
+                }
+                runOnUiThread {
+                    toast(if (ok) "Wallpaper set" else "Couldn't use that image")
+                    // Plain black Minimal would hide a new home wallpaper: offer to show it.
+                    if (ok && isMinimal && which != 1 && !prefs.minimalWallpaper) {
+                        prefs.minimalWallpaper = true
+                        applyWallpaperFor(ui)
+                        toast("Wallpaper set · shown dimmed behind Minimal (change in Settings)")
+                    }
+                    refreshSettings()
+                }
+            }.start()
+        }
+    }
+
+    /** The phone's own picker (Samsung Wallpaper & style, live wallpapers, built-in collections). */
+    private fun openSystemWallpaperPicker() =
+        safeStart(Intent.createChooser(Intent(Intent.ACTION_SET_WALLPAPER), "Choose wallpaper"))
+
 
     /**
      * Two sliders (app size, spacing). Home re-renders live behind a lightly dimmed bottom sheet,
      * so the user sees the result while dragging. Auto-fit still keeps everything on screen.
      */
+    /**
+     * Clock style picker: a bottom sheet over the real home screen. Swipe (or ‹ ›, or tap a dot) and the
+     * actual clock changes live behind it. Done keeps it, Cancel restores the previous style.
+     */
+    private fun clockStyleSheet() {
+        val original = prefs.clockStyle.coerceIn(CLOCK_STYLES.indices)
+        var current = original
+        val pad = dp(20f).toInt()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = android.view.Gravity.CENTER_HORIZONTAL
+            setPadding(pad, dp(10f).toInt(), pad, dp(4f).toInt())
+        }
+        val name = TextView(this).apply {
+            setTextColor(getColor(R.color.text)); textSize = 20f; gravity = android.view.Gravity.CENTER
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+        }
+        val hint = TextView(this).apply {
+            text = "Swipe to try each style"; setTextColor(getColor(R.color.muted)); textSize = 13f; gravity = android.view.Gravity.CENTER
+        }
+        val dotsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER }
+        fun show(i: Int) {
+            current = (i + CLOCK_STYLES.size) % CLOCK_STYLES.size
+            prefs.clockStyle = current
+            applyStyle(); startWordClock()
+            name.text = CLOCK_STYLES[current]
+            for (d in 0 until dotsRow.childCount) {
+                val dot = dotsRow.getChildAt(d)
+                val sel = d == current
+                (dot.layoutParams as LinearLayout.LayoutParams).width = dp(if (sel) 22f else 8f).toInt()
+                dot.background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(4f); setColor(if (sel) getColor(R.color.accent) else getColor(R.color.muted))
+                }
+                dot.requestLayout()
+            }
+        }
+        CLOCK_STYLES.indices.forEach { i ->
+            dotsRow.addView(View(this).apply { setOnClickListener { show(i) } },
+                LinearLayout.LayoutParams(dp(8f).toInt(), dp(8f).toInt()).apply { leftMargin = dp(4f).toInt(); rightMargin = dp(4f).toInt() })
+        }
+        fun arrow(t: String, d: Int) = TextView(this).apply {
+            text = t; textSize = 30f; setTextColor(getColor(R.color.text)); gravity = android.view.Gravity.CENTER
+            setOnClickListener { show(current + d) }
+        }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL }
+        row.addView(arrow("‹", -1), LinearLayout.LayoutParams(dp(56f).toInt(), dp(56f).toInt()))
+        row.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(arrow("›", 1), LinearLayout.LayoutParams(dp(56f).toInt(), dp(56f).toInt()))
+        box.addView(row, LinearLayout.LayoutParams(-1, -2))
+        box.addView(hint)
+        box.addView(dotsRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16f).toInt(); bottomMargin = dp(6f).toInt() })
+        val originalScale = prefs.clockScale
+        val sizeLabel = TextView(this).apply {
+            setTextColor(getColor(R.color.text)); textSize = 15f
+            setPadding(dp(4f).toInt(), dp(14f).toInt(), 0, 0)
+        }
+        fun sizeText() { sizeLabel.text = "Clock size  ·  ${prefs.clockScale}%" }
+        sizeText()
+        val sizeBar = android.widget.SeekBar(this).apply {
+            max = (CLOCK_SCALE_MAX - CLOCK_SCALE_MIN) / 5
+            progress = (prefs.clockScale.coerceIn(CLOCK_SCALE_MIN, CLOCK_SCALE_MAX) - CLOCK_SCALE_MIN) / 5
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar, v: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    prefs.clockScale = CLOCK_SCALE_MIN + v * 5
+                    sizeText(); fitHome() // live on home
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar) {}
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar) {}
+            })
+        }
+        box.addView(sizeLabel, LinearLayout.LayoutParams(-1, -2))
+        box.addView(sizeBar, LinearLayout.LayoutParams(-1, -2))
+        // Colour: Auto (readable on the wallpaper) or a fixed colour; previews live on home.
+        val originalColor = prefs.clockColor
+        val colorLabel = TextView(this).apply {
+            setTextColor(getColor(R.color.text)); textSize = 15f
+            setPadding(dp(4f).toInt(), dp(14f).toInt(), 0, dp(8f).toInt())
+        }
+        val swatches = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL }
+        fun renderSwatches() {
+            colorLabel.text = "Clock colour  ·  ${ClockTheme.NAMES[prefs.clockColor.coerceIn(ClockTheme.NAMES.indices)]}"
+            for (i in 0 until swatches.childCount) {
+                val v = swatches.getChildAt(i) as TextView
+                val sel = i == prefs.clockColor
+                v.background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    if (i == 0) setColor(Color.argb(40, 255, 255, 255)) else setColor(ClockTheme.COLORS[i])
+                    setStroke(dp(if (sel) 2.5f else 1f).toInt(), if (sel) getColor(R.color.accent) else Color.argb(70, 255, 255, 255))
+                }
+            }
+        }
+        ClockTheme.NAMES.indices.forEach { i ->
+            swatches.addView(TextView(this).apply {
+                text = if (i == 0) "A" else ""; gravity = android.view.Gravity.CENTER; textSize = 13f
+                setTextColor(getColor(R.color.text))
+                contentDescription = ClockTheme.NAMES[i]
+                setOnClickListener { prefs.clockColor = i; applyClockColor(); renderSwatches() }
+            }, LinearLayout.LayoutParams(dp(30f).toInt(), dp(30f).toInt()).apply { rightMargin = dp(8f).toInt() })
+        }
+        renderSwatches()
+        box.addView(colorLabel, LinearLayout.LayoutParams(-1, -2))
+        box.addView(swatches, LinearLayout.LayoutParams(-1, -2))
+        // Horizontal swipe anywhere on the sheet.
+        val swipe = android.view.GestureDetector(this, object : android.view.GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+                if (e1 == null || abs(e2.x - e1.x) < dp(40f) || abs(vx) < abs(vy)) return false
+                show(current + if (e2.x < e1.x) 1 else -1)
+                return true
+            }
+        })
+        box.setOnTouchListener { _, ev -> swipe.onTouchEvent(ev) }
+        show(current)
+        val dialog = AlertDialog.Builder(this, DIALOG_THEME)
+            .setTitle("Clock style")
+            .setView(box)
+            .setPositiveButton("Done") { _, _ ->
+                if ((current == STYLE_MODERN || current == STYLE_WEATHER) && prefs.weatherCity == null) askCity()
+            }
+            .setNegativeButton("Cancel") { _, _ -> prefs.clockScale = originalScale; prefs.clockColor = originalColor; show(original); applyClockColor() }
+            .create()
+        dialog.window?.apply {
+            setGravity(android.view.Gravity.BOTTOM)
+            setDimAmount(0.1f) // home stays visible: it IS the preview
+        }
+        dialog.show()
+    }
+
     private fun homeAppsDialog() {
         val pad = dp(24f).toInt()
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, dp(8f).toInt(), pad, 0) }
@@ -1482,22 +2618,78 @@ class MainActivity : Activity() {
         updateInfo()
     }
 
-    private fun pickApp(title: String, onPick: (String?) -> Unit) {
-        val choices = apps
+    override fun pickApp(title: String, onPick: (String?) -> Unit) {
+        val hidden = prefs.hidden
+        val choices = apps.filter { it.key !in hidden } // hidden apps are never offered (or shown) outside the PIN
         val labels = arrayOf("Nothing") + choices.map { it.label }
         menu(title, labels) { which -> onPick(if (which == 0) null else choices[which - 1].key) }
     }
 
-    private fun hiddenAppsMenu() {
-        val hidden = apps.filter { it.key in prefs.hidden }
-        if (hidden.isEmpty()) { toast("No hidden apps"); return }
-        menu("Tap to unhide", hidden.map { it.label }.toTypedArray()) { which ->
-            prefs.hidden = prefs.hidden - hidden[which].key
-            refresh()
+    /**
+     * Secret 3-second hold on [v]: a normal tap still does its usual job; moving (scrolling) cancels.
+     * Fires [onHold] with a small buzz once 3 s pass.
+     */
+    private fun secretHold(v: View, onHold: () -> Unit) {
+        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+        var downX = 0f; var downY = 0f; var fired = false
+        val fire = Runnable { fired = true; v.isPressed = false; v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); onHold() }
+        v.setOnTouchListener { view, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { downX = ev.x; downY = ev.y; fired = false; view.isPressed = true; view.postDelayed(fire, 3000) }
+                MotionEvent.ACTION_MOVE -> if (kotlin.math.abs(ev.x - downX) > slop || kotlin.math.abs(ev.y - downY) > slop) { view.removeCallbacks(fire); view.isPressed = false }
+                MotionEvent.ACTION_UP -> { view.removeCallbacks(fire); if (view.isPressed && !fired) view.performClick(); view.isPressed = false }
+                MotionEvent.ACTION_CANCEL -> { view.removeCallbacks(fire); view.isPressed = false }
+            }
+            true
         }
     }
 
-    private fun menu(title: String, items: Array<String>, onPick: (Int) -> Unit) {
+    /** Hidden apps (after the PIN): tap opens, long-press offers Unhide / App info. */
+    private fun hiddenAppsSheet() {
+        val hidden = prefs.hidden
+        val list = apps.filter { it.key in hidden }.sortedBy { it.label.lowercase() }
+        val dialog = android.app.Dialog(this, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar)
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8f).toInt(), 0, dp(8f).toInt()) }
+        column.addView(TextView(this).apply {
+            text = "Hidden"; setTextColor(Color.WHITE); textSize = 20f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            setPadding(dp(20f).toInt(), dp(12f).toInt(), dp(20f).toInt(), dp(8f).toInt())
+        })
+        if (list.isEmpty()) column.addView(TextView(this).apply {
+            text = "No hidden apps.\nLong-press an app to hide it."
+            setTextColor(Color.argb(190, 255, 255, 255)); textSize = 15f; gravity = android.view.Gravity.CENTER
+            setPadding(dp(20f).toInt(), dp(20f).toInt(), dp(20f).toInt(), dp(24f).toInt())
+        })
+        list.forEach { a ->
+            column.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(dp(20f).toInt(), dp(10f).toInt(), dp(20f).toInt(), dp(10f).toInt())
+                val tv = TypedValue(); theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true); setBackgroundResource(tv.resourceId)
+                addView(android.widget.ImageView(this@MainActivity).apply { setImageDrawable(icons.getOriginal(a)) }, LinearLayout.LayoutParams(dp(40f).toInt(), dp(40f).toInt()))
+                addView(TextView(this@MainActivity).apply {
+                    text = a.label; setTextColor(Color.WHITE); textSize = 17f; setPadding(dp(16f).toInt(), 0, 0, 0)
+                    isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                setOnClickListener { dialog.dismiss(); launch(a) }
+                setOnLongClickListener {
+                    menu(a.label, arrayOf("Unhide", "App info")) { w ->
+                        if (w == 0) { prefs.hidden = prefs.hidden - a.key; dialog.dismiss(); refresh(); toast("${a.label} is visible again") }
+                        else launcherApps.startAppDetailsActivity(a.component, a.user, null, null)
+                    }
+                    true
+                }
+            })
+        }
+        dialog.setContentView(android.widget.ScrollView(this).apply {
+            background = android.graphics.drawable.GradientDrawable().apply { cornerRadius = dp(24f); setColor(Color.parseColor("#1C1C22")) }
+            addView(column)
+        })
+        dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.88f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        dialog.show()
+    }
+
+    override fun menu(title: String, items: Array<String>, onPick: (Int) -> Unit) {
         AlertDialog.Builder(this, DIALOG_THEME)
             .setTitle(title)
             .setItems(items) { _, which -> onPick(which) }
@@ -1521,7 +2713,7 @@ class MainActivity : Activity() {
 
     /** Opens the notification shade. Same hidden-API call Niagara/Olauncher use; needs EXPAND_STATUS_BAR. */
     @SuppressLint("WrongConstant", "PrivateApi")
-    private fun expandNotifications() {
+    override fun expandNotifications() {
         try {
             val service = getSystemService("statusbar")
             Class.forName("android.app.StatusBarManager").getMethod("expandNotificationsPanel").invoke(service)
@@ -1534,9 +2726,43 @@ class MainActivity : Activity() {
         try { startActivity(intent) } catch (e: Exception) { toast("Not available") }
     }
 
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    override fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
-    private fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
+    override fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
+
+    override fun openAppList() = openDrawer()
+
+    override fun openSearch() {
+        openDrawer(searchMode = true) // always with the search bar, even when "auto keyboard" is off
+        search.requestFocus()
+        window.insetsController?.show(WindowInsets.Type.ime())
+    }
+
+
+    /**
+     * Minimal = the original home screen. Its views and logic stay in MainActivity (moving ~1,000 lines
+     * risked changing behaviour); this adapter exposes it as a HomeUi so the shell can swap it out.
+     */
+    private inner class MinimalAdapter : HomeUi {
+        override val id = "minimal"
+        override fun attach(container: FrameLayout) {
+            home.visibility = View.VISIBLE
+            applyHomeAlpha()
+            applyStyle(); renderFavourites(); renderWidgets(); applyCornerButtons(); updateInfo(); updateWeather()
+            if (resumed) startWordClock()
+            if (prefs.widgets.isNotEmpty()) try { widgetHost.startListening() } catch (e: Exception) {}
+        }
+        override fun detach() {
+            stopWordClock()
+            try { cameraManager.unregisterTorchCallback(torchCallback) } catch (e: Exception) {}
+            home.visibility = View.GONE
+            homeAlpha.visibility = View.GONE
+            closeLetterPanel()
+            btnLeft.visibility = View.GONE
+            btnRight.visibility = View.GONE
+        }
+        override fun settingsRows(): List<SettingRow> = minimalSettingsRows()
+    }
 
     // ---------- list adapter: A–Z apps, or search results ----------
 
@@ -1550,7 +2776,7 @@ class MainActivity : Activity() {
 
         fun setApps(a: List<AppEntry>) { all = a; apply() }
         fun filter(q: String) { query = q.trim(); apply() }
-        fun first(): Row? = rows.firstOrNull { it !is Row.Header && it !is Row.GridRow }
+        fun first(): Row? = rows.firstOrNull { it !is Row.Header && it !is Row.GridRow && it !is Row.Recent }
         fun reload() = apply()
 
         private fun apply() {
@@ -1559,6 +2785,7 @@ class MainActivity : Activity() {
             rows = if (query.isEmpty()) {
                 // A–Z list with a letter heading before each group.
                 val out = ArrayList<Row>(all.size + 30)
+                recentApps().takeIf { it.isNotEmpty() }?.let { out += Row.Recent(it) }
                 all.forEach { app ->
                     val c = app.label.firstOrNull()?.uppercaseChar() ?: '#'
                     val letter = if (c.isLetter()) c.toString() else "#"
@@ -1575,6 +2802,7 @@ class MainActivity : Activity() {
                     for (r in out) when (r) {
                         is Row.Header -> { flush(); starts += grid.size; grid += r }
                         is Row.App -> { pending += r.app; if (pending.size == cols) flush() }
+                        is Row.Recent -> grid += r
                         else -> {}
                     }
                     flush()
@@ -1608,6 +2836,9 @@ class MainActivity : Activity() {
             return buildList {
                 Calculator.evaluate(raw)?.let { add(Row.Calc(it)) }
                 apps.forEach { add(Row.App(it.first)) }
+                // After the apps, so "Go" still opens an app; only for clear launcher words.
+                val ql = raw.trim().lowercase()
+                if (ql.length >= 4 && listOf("launcher", "aumverse").any { it.startsWith(ql) || ql.contains(it) }) add(Row.LauncherSettings)
                 addAll(SettingShortcuts.match(this@MainActivity, raw))
                 if (prefs.contactsInSearch) addAll(ContactSearch.find(this@MainActivity, raw))
                 if (raw.trim().length >= 2) add(Row.SettingsSearch(raw.trim()))
@@ -1621,18 +2852,20 @@ class MainActivity : Activity() {
         override fun getCount() = rows.size
         override fun getItem(position: Int) = rows[position]
         override fun getItemId(position: Int) = position.toLong()
-        override fun getViewTypeCount() = 3
+        override fun getViewTypeCount() = 4
         override fun getItemViewType(position: Int) = when (rows[position]) {
             is Row.Header -> 1
             is Row.GridRow -> 2
+            is Row.Recent -> 3
             else -> 0
         }
-        override fun isEnabled(position: Int) = rows[position] !is Row.Header
+        override fun isEnabled(position: Int) = rows[position] !is Row.Header && rows[position] !is Row.Recent
         override fun areAllItemsEnabled() = false
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val row0 = rows[position]
             if (row0 is Row.GridRow) return gridRowView(row0, convertView as? LinearLayout, parent)
+            if (row0 is Row.Recent) return recentRowView(row0)
             if (row0 is Row.Header) {
                 val h = (convertView as? TextView) ?: TextView(this@MainActivity).apply {
                     setTextColor(getColor(R.color.accent))
@@ -1658,9 +2891,47 @@ class MainActivity : Activity() {
                 is Row.Contact -> { tv.text = "Contact › ${row.name}"; tv.setTextColor(muted) }
                 is Row.Web -> { tv.text = "Search web for “${row.query}”"; tv.setTextColor(muted) }
                 is Row.SettingsSearch -> { tv.text = "Search in Settings for “${row.query}”"; tv.setTextColor(muted) }
-                is Row.Header, is Row.GridRow -> {}
+                is Row.LauncherSettings -> { tv.text = "AumVerse Launcher settings"; tv.setTextColor(getColor(R.color.text)) }
+                is Row.Header, is Row.GridRow, is Row.Recent -> {}
             }
             return tv
+        }
+
+        /** "Recent" strip: heading + up to 5 recently opened apps (icon above name), filling the list's top space. */
+        private fun recentRowView(row: Row.Recent): View {
+            val box = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(6f).toInt()) }
+            box.addView(TextView(this@MainActivity).apply {
+                text = "RECENT"; setTextColor(getColor(R.color.accent)); textSize = 13f; letterSpacing = 0.12f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setPadding(0, dp(6f).toInt(), 0, dp(6f).toInt())
+            })
+            val strip = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            for (i in 0 until RECENT_SHOWN) {
+                val app = row.apps.getOrNull(i)
+                val cell = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = android.view.Gravity.CENTER_HORIZONTAL
+                    setPadding(dp(2f).toInt(), dp(6f).toInt(), dp(2f).toInt(), dp(6f).toInt())
+                    if (app != null) {
+                        val tv = TypedValue()
+                        theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, tv, true)
+                        setBackgroundResource(tv.resourceId)
+                        addView(android.widget.ImageView(this@MainActivity).apply {
+                            setImageDrawable(if (prefs.iconMode == 1) icons.get(app) else icons.getOriginal(app))
+                        }, LinearLayout.LayoutParams(dp(46f).toInt(), dp(46f).toInt()))
+                        addView(TextView(this@MainActivity).apply {
+                            text = app.label; setTextColor(getColor(R.color.text)); textSize = 12f; typeface = family()
+                            isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END; gravity = android.view.Gravity.CENTER
+                            setPadding(0, dp(5f).toInt(), 0, 0)
+                        }, LinearLayout.LayoutParams(-1, -2))
+                        setOnClickListener { launch(app) }
+                        setOnLongClickListener { appMenu(app); true }
+                    }
+                }
+                strip.addView(cell, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+            box.addView(strip, LinearLayout.LayoutParams(-1, -2))
+            return box
         }
 
         /** Grid row: equal-width cells (icon above a short label). Cells keep their own tap/long-press. */
@@ -1713,20 +2984,27 @@ class MainActivity : Activity() {
 
     private companion object {
         const val MAX_FAVOURITES = 12
-        const val MAX_WIDGETS = 3
+        const val RECENT_SHOWN = 5
         const val WIDGET_HOST_ID = 7301
         const val REQ_BIND = 1
         const val REQ_CONFIG = 2
         const val REQ_EXPORT = 3
+        const val REQ_HOME_ROLE = 7399
         const val REQ_IMPORT = 4
         const val REQ_CONTACTS = 5
+        const val REQ_WALLPAPER = 6
+        /** Widget's own settings for an existing widget: nothing to do with the result (the widget updates itself). */
+        const val REQ_RECONFIG = 9
         const val DIALOG_THEME = android.R.style.Theme_DeviceDefault_Dialog_Alert
         const val DALTONIZER_ENABLED = "accessibility_display_daltonizer_enabled"
         const val DALTONIZER = "accessibility_display_daltonizer"
         val DOT_COLOR = Color.parseColor("#C9A86A")
 
+        val UI_STYLES = arrayOf("minimal", "ios")
+        val UI_STYLE_NAMES = arrayOf("Minimal", "iOS")
         val CLOCK_STYLES = arrayOf(
             "Stacked", "Classic", "Words", "Modern (One UI)", "Flip", "Minimal", "Circle (battery)", "Weather & Clock",
+            "Analog + date", "Dot matrix", "Digital LCD",
         )
         const val STYLE_STACKED = 0
         const val STYLE_CLASSIC = 1
@@ -1736,6 +3014,13 @@ class MainActivity : Activity() {
         const val STYLE_MINIMAL = 5
         const val STYLE_CIRCLE = 6
         const val STYLE_WEATHER = 7
+        const val STYLE_ANALOG = 8
+        const val STYLE_DOTS = 9
+        const val STYLE_LCD = 10
+        /** Styles that redraw on the minute tick (the rest are TextClocks). */
+        val TICK_STYLES = setOf(STYLE_WORDS, STYLE_ANALOG, STYLE_DOTS, STYLE_LCD)
+        const val CLOCK_SCALE_MIN = 60
+        const val CLOCK_SCALE_MAX = 140
         const val WEATHER_TTL_MS = 60 * 60 * 1000L
         val FONT_NAMES = arrayOf("Default", "Light", "Condensed", "Serif", "Mono")
         val FONT_FAMILIES = arrayOf("sans-serif", "sans-serif-light", "sans-serif-condensed", "serif", "monospace")

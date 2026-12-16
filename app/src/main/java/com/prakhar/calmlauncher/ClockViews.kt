@@ -174,6 +174,19 @@ class AlphabetBar(context: Context, attrs: AttributeSet?) : View(context, attrs)
     var letters: List<String> = emptyList()
         set(v) { field = v; selected = -1; invalidate() }
     var onPick: ((Int) -> Unit)? = null
+    /** Called when the finger lifts off the bar. */
+    var onRelease: (() -> Unit)? = null
+    /** Draw the big letter bubble next to the wave (off on home, where the app panel shows the letter). */
+    var showBubble = true
+    /**
+     * Compact (app list): letters packed at most [maxStepDp] apart and anchored to the bottom of the view,
+     * so the whole index sits within thumb reach. Off (home bar): letters spread over the full height.
+     */
+    var compact = false
+        set(v) { field = v; invalidate() }
+    var maxStepDp = 26f
+    /** Letter size in compact mode, relative to the base 11sp. */
+    var compactScale = 1.3f
 
     private val dens = context.resources.displayMetrics.density
     private val stripW = 26f * dens            // visible bar width at the right edge
@@ -192,22 +205,40 @@ class AlphabetBar(context: Context, attrs: AttributeSet?) : View(context, attrs)
     }
     private val bubble = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1C1C24") }
     private val bubbleRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.5f * dens }
-    private val muted = Color.parseColor("#7A7A84")
-    private val bright = Color.parseColor("#F2F2F5")
+    private var muted = Color.parseColor("#7A7A84")
+    private var bright = Color.parseColor("#F2F2F5")
+
+    /** Dark letters for a light wallpaper (home bar), light letters otherwise. */
+    fun setOnLight(onLight: Boolean) {
+        muted = Color.parseColor(if (onLight) "#55555E" else "#7A7A84")
+        bright = Color.parseColor(if (onLight) "#141418" else "#F2F2F5")
+        invalidate()
+    }
     private val accent = context.getColor(R.color.accent)
 
-    private fun stepY() = if (letters.isEmpty()) 0f else height.toFloat() / letters.size
+    private fun stepY(): Float {
+        if (letters.isEmpty()) return 0f
+        val even = height.toFloat() / letters.size
+        return if (compact) minOf(even, maxStepDp * dens) else even
+    }
+
+    /** Top of the letter column in view coordinates (letters occupy [indexTop, height]). */
+    val indexTop get() = top0()
+
+    /** Where the first letter's slot starts (bottom-anchored when compact). */
+    private fun top0() = if (compact) height - stepY() * letters.size else 0f
 
     override fun onDraw(c: Canvas) {
         if (letters.isEmpty()) return
         val step = stepY()
+        val t0 = top0()
         val cx = width - stripW / 2f
         val p = progress
         letters.forEachIndexed { i, l ->
-            val y = step * i + step / 2
+            val y = t0 + step * i + step / 2
             val d = (y - touchY) / (step * spread)
             val influence = (Math.exp((-d * d).toDouble()).toFloat()) * p
-            paint.textSize = baseSize * (1f + 0.9f * influence)
+            paint.textSize = baseSize * (if (compact) compactScale else 1f) * (1f + 0.9f * influence)
             paint.color = when {
                 i == selected && p > 0f -> accent
                 influence > 0.05f -> blend(muted, bright, influence)
@@ -217,7 +248,7 @@ class AlphabetBar(context: Context, attrs: AttributeSet?) : View(context, attrs)
             c.drawText(l, x, y - (paint.descent() + paint.ascent()) / 2, paint)
         }
         // Bubble with the chosen letter, floating left of the wave.
-        if (selected in letters.indices && p > 0f) {
+        if (showBubble && selected in letters.indices && p > 0f) {
             val r = 30f * dens
             val bx = cx - maxShift - 30f * dens - r
             val by = touchY.coerceIn(r, height - r)
@@ -244,6 +275,7 @@ class AlphabetBar(context: Context, attrs: AttributeSet?) : View(context, attrs)
 
     private fun animateTo(target: Float) {
         animator?.cancel()
+        if (!Motion.on) { progress = target; if (target == 0f) selected = -1; invalidate(); return }
         animator = android.animation.ValueAnimator.ofFloat(progress, target).apply {
             duration = if (target > progress) 160 else 260
             interpolator = android.view.animation.DecelerateInterpolator()
@@ -261,6 +293,7 @@ class AlphabetBar(context: Context, attrs: AttributeSet?) : View(context, attrs)
         when (e.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
                 if (e.x < width - stripW * 1.6f) return false // not on the strip: let the list scroll
+                if (e.y < top0() - stepY()) return false       // above the compact index: list area
                 parent?.requestDisallowInterceptTouchEvent(true)
                 touchY = e.y
                 pick(e.y)
@@ -271,13 +304,15 @@ class AlphabetBar(context: Context, attrs: AttributeSet?) : View(context, attrs)
                 pick(e.y)
                 invalidate()
             }
-            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> animateTo(0f)
+            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> { animateTo(0f); onRelease?.invoke() }
         }
         return true
     }
 
     private fun pick(y: Float) {
-        val i = ((y / height) * letters.size).toInt().coerceIn(0, letters.size - 1)
+        val step = stepY()
+        if (step <= 0f) return
+        val i = ((y - top0()) / step).toInt().coerceIn(0, letters.size - 1)
         if (i != selected) {
             selected = i
             performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)

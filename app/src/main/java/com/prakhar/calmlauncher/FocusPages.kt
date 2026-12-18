@@ -194,6 +194,11 @@ class SevenSegmentView(context: Context) : View(context) {
     var text = "25:00"
         set(v) { if (v != field) { field = v; invalidate() } }
     var color = Color.WHITE
+    /** Segment thickness and digit width multipliers (1 = the classic look). */
+    var thickness = 1f
+        set(v) { field = v; invalidate() }
+    var widthScale = 1f
+        set(v) { field = v; requestLayout(); invalidate() }
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val r = RectF()
 
@@ -202,16 +207,16 @@ class SevenSegmentView(context: Context) : View(context) {
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
-        setMeasuredDimension(w, (w * 0.3f).toInt())
+        setMeasuredDimension(w, (w * 0.3f / widthScale).toInt()) // wider digits, same height
     }
 
     override fun onDraw(c: Canvas) {
         p.color = color
         val h = height.toFloat()
-        val dw = h * 0.52f           // digit width
-        val t = h * 0.085f           // segment thickness
-        val gap = h * 0.16f          // between digits
-        val colonW = h * 0.22f
+        val dw = h * 0.52f * widthScale // digit width
+        val t = h * 0.085f * thickness  // segment thickness
+        val gap = h * 0.16f * widthScale // between digits
+        val colonW = h * 0.22f * widthScale
         val total = 4 * dw + 3 * gap + colonW
         var x = (width - total) / 2f
         for (ch in text) {

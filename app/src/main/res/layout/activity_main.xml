@@ -62,16 +62,6 @@
                 android:textSize="84sp"
                 android:visibility="gone" />
 
-            <!-- Words: "nine" / "forty-one". Updated once a minute while home is visible. -->
-            <TextView
-                android:id="@+id/clockWords"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:includeFontPadding="false"
-                android:lineSpacingMultiplier="0.95"
-                android:textColor="@color/text"
-                android:textSize="52sp"
-                android:visibility="gone" />
 
             <!-- Modern (One UI) / Weather & Clock: card with time + date left, weather right. -->
             <LinearLayout
@@ -417,10 +407,13 @@
             android:id="@+id/hint"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="Swipe up for apps · long-press an app to add it here"
+            android:layout_marginTop="8dp"
+            android:layout_marginEnd="44dp"
+            android:paddingTop="12dp"
+            android:paddingBottom="12dp"
+            android:text="+  Tap to add your favourite apps"
             android:textColor="@color/faint"
-            android:textSize="13sp" />
+            android:textSize="16sp" />
     </LinearLayout>
 
     <!-- Minimal home A–Z bar (Niagara-style): drag a letter to see that letter's apps on home. -->

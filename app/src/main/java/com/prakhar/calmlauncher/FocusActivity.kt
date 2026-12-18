@@ -782,10 +782,7 @@ class FocusActivity : Activity() {
     }
 
     private fun chooser(title: String, items: List<String>, onPick: (Int) -> Unit) {
-        android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(title)
-            .setItems(items.toTypedArray()) { _, i -> onPick(i) }
-            .show()
+        ActionSheet.show(this, title, items.toTypedArray(), plain = true, onPick = onPick)
     }
 
     private fun widgetLabel(info: AppWidgetProviderInfo): String {

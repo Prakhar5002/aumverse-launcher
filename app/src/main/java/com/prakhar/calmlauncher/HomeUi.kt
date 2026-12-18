@@ -37,7 +37,10 @@ interface Shell {
     fun closeSettings()
     fun expandNotifications()
     fun lockScreen()
-    fun menu(title: String, items: Array<String>, onPick: (Int) -> Unit)
+    /** Shows a list menu; returns it so a caller can close it (e.g. when a held item starts dragging). */
+    fun menu(title: String, items: Array<String>, onPick: (Int) -> Unit): android.app.Dialog
+    /** Like [menu] for lists of names (apps, widgets, folders): no action icons or red rows from the wording. */
+    fun pickFrom(title: String, items: Array<String>, onPick: (Int) -> Unit): android.app.Dialog
     fun pickApp(title: String, onPick: (String?) -> Unit)
     fun toast(msg: String)
     fun dp(v: Float): Float

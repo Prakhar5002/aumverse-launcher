@@ -63,7 +63,7 @@ object HiddenLock {
                 val fails = prefs.hiddenFails + 1
                 prefs.hiddenFails = fails
                 val lock = HiddenPin.lockoutMs(fails)
-                if (lock > 0) { prefs.hiddenLockUntil = System.currentTimeMillis() + lock; lockedMessage(a, prefs) }
+                if (lock > 0) { prefs.lockHidden(lock, bootCount(a)); lockedMessage(a, prefs) }
                 else toast(a, "Wrong PIN")
             }
         }
@@ -71,7 +71,7 @@ object HiddenLock {
 
     /** True (and says so) while PIN entry is locked after too many wrong tries. Kept in prefs, so a restart doesn't reset it. */
     private fun lockedMessage(a: Activity, prefs: Prefs): Boolean {
-        val left = prefs.hiddenLockUntil - System.currentTimeMillis()
+        val left = prefs.hiddenLockLeft(bootCount(a))
         if (left <= 0) return false
         val s = (left + 999) / 1000
         toast(a, "Too many attempts. Try again in " + if (s >= 60) "${(s + 59) / 60} min" else "$s s")
@@ -86,7 +86,7 @@ object HiddenLock {
                 pinDialog(a, "Confirm PIN", null) { second ->
                     if (second != first) { toast(a, "PINs didn't match"); return@pinDialog }
                     prefs.hiddenPin = HiddenPin.make(first)
-                    prefs.hiddenFails = 0; prefs.hiddenLockUntil = 0L
+                    prefs.hiddenFails = 0; prefs.clearHiddenLock()
                     toast(a, "PIN saved")
                     then?.invoke()
                 }

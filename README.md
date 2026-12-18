@@ -9,7 +9,7 @@ Plus a StandBy-style Focus mode, One UI-style widgets, and private hidden apps, 
 ![Android](https://img.shields.io/badge/Android-14%2B-3DDC84?logo=android&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.x-7F52FF?logo=kotlin&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-none-success)
-![Tests](https://img.shields.io/badge/unit%20tests-69-blue)
+![Tests](https://img.shields.io/badge/unit%20tests-82-blue)
 
 </div>
 
@@ -34,7 +34,7 @@ Most launchers are either beautiful or calm. AumVerse tries to be both. Pick the
 
 ### iOS UI
 - Home pages with dock, folders, and the **jiggle edit mode**
-- **App Library** with automatic categories, your own folders and search
+- **App Library** with automatic categories, your own folders and search: drag folders and the apps inside them into any order, drag an app out of a folder onto another one, and rename or delete any folder
 - **Today View** widgets page to the left of home
 - **Spotlight** (swipe down) with recent and suggested apps, web and in-app search shortcuts
 - Interactive, finger-following swipe animations (can be turned off to save battery)
@@ -54,7 +54,9 @@ Most launchers are either beautiful or calm. AumVerse tries to be both. Pick the
 - **Hidden apps** behind a PIN (stored only as a salted PBKDF2 hash; setting it needs your fingerprint or screen lock)
 - Nothing on screen hints that hidden apps exist; they never show up in search, suggestions, pickers or backups
 - Growing lockout after wrong PINs, and backups never reveal or un-hide your hidden apps
-- No analytics or ads. The only network request is optional weather from [Open-Meteo](https://open-meteo.com) (no account, no API key), for the city you choose
+- No analytics, ads, accounts or trackers. The only network request is optional weather from [Open-Meteo](https://open-meteo.com) (no account, no API key), for the city you choose
+- Nothing is backed up to the cloud or copied to a new phone automatically; Settings → Privacy → *What AumVerse uses* explains every permission
+- Full details: [Privacy Policy](PRIVACY.md)
 
 ### And more
 Backup and restore of settings · default-home prompt · notification dots · grayscale and double-tap to lock · respects Android's *Remove animations*.

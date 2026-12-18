@@ -5,14 +5,14 @@ plugins {
 
 android {
     namespace = "com.prakhar.calmlauncher"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.prakhar.calmlauncher"
         minSdk = 34          // personal build for the S25 Ultra (Android 15+)
-        targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        targetSdk = 36
+        versionCode = 7
+        versionName = "1.2.2"
     }
 
     buildTypes {

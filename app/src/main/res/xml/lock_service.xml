@@ -4,5 +4,6 @@
     android:accessibilityEventTypes="typeContextClicked"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:canRetrieveWindowContent="false"
+    android:isAccessibilityTool="false"
     android:description="@string/lock_service_description"
     android:notificationTimeout="1000" />

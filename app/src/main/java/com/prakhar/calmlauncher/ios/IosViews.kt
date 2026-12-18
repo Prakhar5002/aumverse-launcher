@@ -72,6 +72,14 @@ class PagerView(context: Context) : ViewGroup(context) {
         if (changed) onPageChanged?.invoke(page)
     }
 
+    /** Every horizontal scroll step, including drags and animations (scrollX in px). */
+    var onScroll: ((Int) -> Unit)? = null
+
+    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+        super.onScrollChanged(l, t, oldl, oldt)
+        onScroll?.invoke(l)
+    }
+
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
             scrollTo(scroller.currX, 0)
@@ -103,17 +111,20 @@ class PagerView(context: Context) : ViewGroup(context) {
     var isOnWidget: ((Float, Float) -> Boolean)? = null
     private var swipeUpFired = false
     private var swipeTracker: VelocityTracker? = null
+    /** Set mid-touch by a child that took the gesture (App Library folder drag): no swipe up/down this touch. */
+    var gesturesHeld = false
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             // Decided at touch-down: if the page was scrolled, this drag scrolls it back instead of opening search.
             MotionEvent.ACTION_DOWN -> {
                 val onWidget = isOnWidget?.invoke(ev.rawX, ev.rawY) == true
+                gesturesHeld = false
                 dDownX = ev.x; dDownY = ev.y; swipeDownFired = false; swipeAllowed = !onWidget && canSwipeDown?.invoke() != false
                 swipeUpFired = false; swipeUpAllowed = !onWidget && onSwipeUp != null && canSwipeUp?.invoke() == true
                 swipeTracker?.recycle(); swipeTracker = VelocityTracker.obtain()
             }
-            MotionEvent.ACTION_MOVE -> if (!swipeDownFired && !swipeUpFired && !paging) {
+            MotionEvent.ACTION_MOVE -> if (!swipeDownFired && !swipeUpFired && !paging && !gesturesHeld) {
                 val dx = ev.x - dDownX
                 val dy = ev.y - dDownY
                 if (swipeUpAllowed && -dy > slop * 3 && -dy > abs(dx) * 1.5f) {

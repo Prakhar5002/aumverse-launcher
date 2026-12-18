@@ -28,6 +28,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.prakhar.calmlauncher.AppGridPicker
 import com.prakhar.calmlauncher.AppEntry
 import com.prakhar.calmlauncher.WidgetFrame
 import com.prakhar.calmlauncher.WidgetStyle
@@ -84,6 +85,7 @@ class IosUi(private val shell: Shell) : HomeUi {
         root.addView(dim, FrameLayout.LayoutParams(-1, -1))
         pager = PagerView(ctx).apply {
             onPageChanged = { renderDots(); updateDockForPage() }
+            onScroll = { if (search == null) applyBackdrop(swiping = true) }
             // iOS-style interactive swipe down: the search screen follows the finger, then completes or springs back.
             onSwipeDownStart = {
                 val lib = isLibraryPage(page)
@@ -110,7 +112,7 @@ class IosUi(private val shell: Shell) : HomeUi {
             canSwipeDown = {
                 when {
                     isLibraryPage(page) -> (libraryScroll?.scrollY ?: 0) == 0
-                    isTodayPage(page) -> (today?.view?.scrollY ?: 0) == 0
+                    isTodayPage(page) -> (today?.scrollY ?: 0) == 0
                     else -> true
                 }
             }
@@ -204,6 +206,7 @@ class IosUi(private val shell: Shell) : HomeUi {
 
     override fun onBack(): Boolean {
         if (search != null) { closeIosSearch(); return true }
+        libDrag?.cancel(); today?.cancelDrag()
         if (overlay != null) { closeOverlay(); return true }
         if (jiggle) { stopJiggle(); return true }
         // Back from the App Library returns to the first home page (as on iPhone).
@@ -248,6 +251,7 @@ class IosUi(private val shell: Shell) : HomeUi {
 
     override fun onHomePressed() {
         com.prakhar.calmlauncher.WidgetStyleEditor.dismissOpen() // its preview borrows a widget's live view
+        libDrag?.cancel(); today?.cancelDrag() // a folder or widget mid-drag must not land wherever the finger is lifted later
         closeIosSearchNow()
         closeOverlay()
         if (jiggle) stopJiggle()
@@ -261,6 +265,9 @@ class IosUi(private val shell: Shell) : HomeUi {
 
     private var search: IosSearch? = null
     private var libraryScroll: ScrollView? = null
+    private var libDrag: LibDragLayer? = null
+    /** Scroll position to restore when the App Library is rebuilt after an edit (not after leaving it). */
+    private var keepLibraryScroll = 0
     private var hiddenForSearch: List<View> = emptyList()
 
     /** 0 = home, 1 = search fully open. Drives the iOS-style transition both ways. */
@@ -366,10 +373,41 @@ class IosUi(private val shell: Shell) : HomeUi {
     private fun blurSupported(): Boolean =
         ctx.getSystemService(android.view.WindowManager::class.java).isCrossWindowBlurEnabled
 
-    private fun applyBackdrop() {
+    private val backdrop = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+    private var backdropBlurPx = -1
+
+    /**
+     * Wallpaper dim + blur. The App Library and Today View go darker and blurrier (as on iPhone) so their
+     * labels and widgets stay readable on any wallpaper; it eases in with the swipe towards them.
+     */
+    private fun applyBackdrop(swiping: Boolean = false) {
         val w = ctx.window
-        w.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.argb(prefs.iosWallpaperDim.coerceIn(0, 60) * 255 / 100, 0, 0, 0)))
-        w.setBackgroundBlurRadius(if (blurSupported()) shell.dp(prefs.iosWallpaperBlur.coerceIn(0, 40).toFloat()).toInt() else 0)
+        val blur = blurSupported()
+        val e = sidePageAmount()
+        val baseDim = prefs.iosWallpaperDim.coerceIn(0, 60) / 100f
+        val baseBlur = prefs.iosWallpaperBlur.coerceIn(0, 40).toFloat()
+        // Always clearly darker than home (and darker still without blur, where darkness alone gives contrast).
+        val sideDim = maxOf(if (blur) SIDE_DIM else SIDE_DIM_NO_BLUR, baseDim + SIDE_EXTRA_DIM).coerceAtMost(SIDE_MAX_DIM)
+        val dim = baseDim + (sideDim - baseDim) * e
+        backdrop.color = Color.argb((dim * 255).toInt(), 0, 0, 0)
+        if (w.decorView.background !== backdrop) w.setBackgroundDrawable(backdrop)
+        val sideBlur = maxOf(SIDE_BLUR_DP, baseBlur + SIDE_EXTRA_BLUR_DP)
+        val px = if (blur) shell.dp(baseBlur + (sideBlur - baseBlur) * e).toInt() else 0
+        // Each blur change is a window update: while swiping, only in 4dp steps (and always at the ends).
+        // Otherwise always set it: search and the app drawer change the window blur too.
+        if (!swiping || backdropBlurPx < 0 || kotlin.math.abs(px - backdropBlurPx) >= shell.dp(4f).toInt() || e == 0f || e == 1f) {
+            if (!swiping || px != backdropBlurPx) w.setBackgroundBlurRadius(px)
+            backdropBlurPx = px
+        }
+    }
+
+    /** 1 on the App Library or Today View, 0 on home pages, in between while swiping. */
+    private fun sidePageAmount(): Float {
+        if (!::pager.isInitialized || pager.width == 0) return 0f
+        val pos = pager.scrollX.toFloat() / pager.width
+        var e = 0f
+        for (i in 0 until pager.childCount) if (isLibraryPage(i) || isTodayPage(i)) e = maxOf(e, 1f - kotlin.math.abs(pos - i))
+        return e.coerceIn(0f, 1f)
     }
 
     override fun onDrawerClosed() = applyBackdrop()
@@ -377,6 +415,7 @@ class IosUi(private val shell: Shell) : HomeUi {
     private fun clearBackdrop() {
         ctx.window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
         ctx.window.setBackgroundBlurRadius(0) // no blur cost behind Minimal
+        backdropBlurPx = -1
     }
 
     // ---------- sizes + loading ----------
@@ -478,7 +517,7 @@ class IosUi(private val shell: Shell) : HomeUi {
         pager.removeAllViews()
         renderedTodayStart = todayStart
         if (todayStart == 1) {
-            val t = today ?: IosToday(ctx, shell).also { today = it }
+            val t = today ?: IosToday(ctx, shell).also { today = it; it.onArm = { pager.gesturesHeld = true } }
             (t.view.parent as? ViewGroup)?.removeView(t.view)
             pager.addView(t.view)
         }
@@ -1044,7 +1083,7 @@ class IosUi(private val shell: Shell) : HomeUi {
     }
 
     private fun folderNameFor(key: String): String =
-        groups.firstOrNull { it.title != "Recently Added" && key in it.keys }?.title ?: "Folder"
+        groups.firstOrNull { key in it.keys }?.title ?: "Folder"
 
     private fun quickMenu(pos: Pos) {
         val l = layout ?: return
@@ -1074,7 +1113,8 @@ class IosUi(private val shell: Shell) : HomeUi {
 
     // ---------- folders + overlays ----------
 
-    private fun panel(title: View, content: View, onClose: (() -> Unit)? = null) {
+    /** [wrap] can put a layer around the panel's scroll view (App Library folders use it for drag and drop). */
+    private fun panel(title: View, content: View, onClose: (() -> Unit)? = null, wrap: ((ScrollView) -> View)? = null): ScrollView {
         closeOverlay()
         val scrim = FrameLayout(ctx).apply {
             setBackgroundColor(Color.argb(140, 0, 0, 0))
@@ -1088,24 +1128,31 @@ class IosUi(private val shell: Shell) : HomeUi {
             background = GradientDrawable().apply { cornerRadius = shell.dp(34f); setColor(Color.argb(225, 40, 40, 46)) }
         }
         box.addView(title, LinearLayout.LayoutParams(-1, -2))
-        box.addView(ScrollView(ctx).apply { addView(content) }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = shell.dp(12f).toInt() })
+        val sv = ScrollView(ctx).apply { addView(content) }
+        box.addView(wrap?.invoke(sv) ?: sv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = shell.dp(12f).toInt() })
         val w = (root.width * 0.86f).toInt()
         scrim.addView(box, FrameLayout.LayoutParams(w, -2, Gravity.CENTER))
         root.addView(scrim, FrameLayout.LayoutParams(-1, -1))
         overlay = scrim
         overlayOnClose = onClose
+        return sv
     }
 
     private fun closeOverlay() {
         val o = overlay ?: return
         overlay = null
+        if (o.findFocus() is EditText) ctx.window.insetsController?.hide(android.view.WindowInsets.Type.ime()) // e.g. Back from the app picker's search
         overlayOnClose?.invoke()
         overlayOnClose = null
         (o.parent as? ViewGroup)?.removeView(o)
     }
 
-    /** Grid of app cells for a panel; [onLong] gives per-app long-press actions. */
-    private fun appsGrid(apps: List<AppEntry>, onLong: (AppEntry) -> Unit): View {
+    /**
+     * Grid of app cells for a panel; [onLong] gives per-app long-press actions. With [drag], a hold goes through
+     * that layer instead (hold = [onLong], hold + drag = reorder) and the cells become its tiles.
+     */
+    private fun appsGrid(apps: List<AppEntry>, drag: LibDragLayer? = null, onLong: (AppEntry) -> Any?): View {
+        val cells = ArrayList<View>()
         val cols = 3
         val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
         apps.chunked(cols).forEach { rowApps ->
@@ -1115,12 +1162,14 @@ class IosUi(private val shell: Shell) : HomeUi {
                 val cell: View = if (a == null) View(ctx) else iconCell(ImageView(ctx).apply { setImageBitmap(icons.bitmap(a)) }, a.label, false, null).apply {
                     setPadding(0, shell.dp(8f).toInt(), 0, shell.dp(8f).toInt())
                     setOnClickListener { closeOverlay(); shell.launch(a) }
-                    setOnLongClickListener { onLong(a); true }
+                    if (drag == null) setOnLongClickListener { onLong(a); true }
+                    else { drag.onHold(this) { onLong(a) as? android.app.Dialog }; cells += this }
                 }
                 row.addView(cell, LinearLayout.LayoutParams(0, -2, 1f))
             }
             col.addView(row)
         }
+        drag?.tiles = cells
         return col
     }
 
@@ -1145,24 +1194,21 @@ class IosUi(private val shell: Shell) : HomeUi {
                 } else launcherApps.startAppDetailsActivity(a.component, a.user, null, null)
             }
         }
-        panel(name, grid) {
+        panel(name, grid, onClose = {
             val newName = name.text.toString().trim()
             if (newName.isNotEmpty() && newName != f.name) { layout = layout?.renameFolder(f.id, newName); save(); render() }
-        }
+        })
         if (focusName) name.requestFocus()
     }
 
     // ---------- App Library ----------
 
     private fun buildGroups(): List<LibGroup> {
-        val pm = ctx.packageManager
         val libs = shell.apps.filter { it.key !in prefs.hidden }.map { a ->
-            val pkg = a.component.packageName
-            val cat = try { launcherApps.getApplicationInfo(pkg, 0, a.user).category } catch (e: Exception) { -1 }
-            val installed = if (a.isMainUser) try { pm.getPackageInfo(pkg, 0).firstInstallTime } catch (e: Exception) { 0L } else 0L
-            LibApp(a.key, a.label, cat, installed, !a.isMainUser)
+            val cat = try { launcherApps.getApplicationInfo(a.component.packageName, 0, a.user).category } catch (e: Exception) { -1 }
+            LibApp(a.key, a.label, cat, !a.isMainUser)
         }
-        return AppCategories.group(libs, System.currentTimeMillis(), libFolders())
+        return AppCategories.arranged(AppCategories.ordered(AppCategories.group(libs, libFolders(), libMoved(), libDeleted()), libOrder()), libAppOrder())
     }
 
     /**
@@ -1196,6 +1242,8 @@ class IosUi(private val shell: Shell) : HomeUi {
         fun px(v: Float) = (v * d).toInt()
         val scroll = ScrollView(ctx).apply { isVerticalScrollBarEnabled = false }
         libraryScroll = scroll
+        val drag = LibDragLayer(ctx, scroll)
+        libDrag = drag
         val col = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 0, 0, shell.dp(24f).toInt())
@@ -1221,7 +1269,8 @@ class IosUi(private val shell: Shell) : HomeUi {
             leftMargin = px(m.side); rightMargin = px(m.side)
         })
         // Category tiles, then a "New Folder" tile at the end (keeps the iOS spacing under the search bar).
-        val tiles: List<View> = groups.map { libraryTile(it, m) } + newFolderTile(m)
+        val folderTiles = groups.map { libraryTile(it, m) }
+        val tiles: List<View> = folderTiles + newFolderTile(m)
         tiles.chunked(2).forEach { pair ->
             val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; setPadding(px(m.side), 0, px(m.side), 0) }
             pair.forEachIndexed { i, v ->
@@ -1230,7 +1279,18 @@ class IosUi(private val shell: Shell) : HomeUi {
             col.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = shell.dp(16f).toInt() })
         }
         scroll.addView(col)
-        return scroll
+        val keep = keepLibraryScroll
+        keepLibraryScroll = 0
+        if (keep > 0) scroll.post { scroll.scrollTo(0, keep) }
+        // Hold a folder and drag it onto another folder's place; New Folder stays last.
+        drag.tiles = folderTiles
+        drag.onArm = { pager.gesturesHeld = true }
+        drag.onDrop = { from, to ->
+            saveLibOrder(AppCategories.reorder(groups.map { it.title }, from, to, libOrder()))
+            drag.post { refreshLibrary() } // rebuild after this touch is done (the layer handling it gets replaced)
+        }
+        drag.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+        return drag
     }
 
     /** iOS category label under a tile: 12pt, slightly dimmed white. */
@@ -1258,8 +1318,8 @@ class IosUi(private val shell: Shell) : HomeUi {
             slots += ImageView(ctx).apply {
                 setImageBitmap(icons.bitmap(a))
                 setOnClickListener { shell.launch(a) }
-                setOnLongClickListener { libAppMenu(a); true }
-            }
+                contentDescription = a.label
+            } // a hold anywhere on the tile is the folder's (menu or drag); app menus are inside the opened folder
         }
         if (apps.size > 4) {
             // Four minis in the last slot, like iOS (gap ≈ 10% of an icon).
@@ -1273,7 +1333,7 @@ class IosUi(private val shell: Shell) : HomeUi {
                 }
                 quad.addView(r, LinearLayout.LayoutParams(-2, -2).apply { if (ri == 1) topMargin = miniGap })
             }
-            quad.setOnClickListener { panel(labelView(g.title).apply { textSize = 20f }, appsGrid(apps) { a -> libAppMenu(a) }) }
+            quad.setOnClickListener { openLibGroup(g.title) }
             slots += quad
         }
         while (slots.size < 4) slots += View(ctx) // every tile is the same 2×2 square, like iOS
@@ -1283,12 +1343,11 @@ class IosUi(private val shell: Shell) : HomeUi {
             box.addView(r, LinearLayout.LayoutParams(-2, -2).apply { if (ri == 1) topMargin = px(m.iconGap) })
         }
         tile.addView(box, LinearLayout.LayoutParams(px(m.tile), px(m.tile)))
-        tile.addView(libLabel(g.title), LinearLayout.LayoutParams(-1, -2))
-        if (libFolders().any { it.title == g.title }) {
-            val edit = View.OnLongClickListener { libFolderMenu(g.title); true }
-            tile.setOnLongClickListener(edit); box.setOnLongClickListener(edit)
-            if (apps.isEmpty()) box.setOnClickListener { pickLibFolderApps(g.title) }
-        }
+        tile.addView(libLabel(shown(g.title)), LinearLayout.LayoutParams(-1, -2))
+        libDrag?.onHold(tile) { libFolderMenu(g.title) }
+        // Tap the tile's empty space or its name: open the folder (an empty folder of yours: pick its apps).
+        val open = View.OnClickListener { if (apps.isNotEmpty()) openLibGroup(g.title) else if (libFolders().any { it.title == g.title }) pickLibFolderApps(g.title) }
+        box.setOnClickListener(open); tile.setOnClickListener(open)
         return tile
     }
 
@@ -1311,6 +1370,97 @@ class IosUi(private val shell: Shell) : HomeUi {
             }
         }
         panel(labelView("Hidden").apply { textSize = 20f }, content)
+    }
+
+    /** An App Library folder opened in full. Hold an app and drag it to rearrange the folder. */
+    private fun openLibGroup(title: String, scrollY: Int = 0) {
+        val g = groups.firstOrNull { it.title == title } ?: return
+        val apps = g.keys.mapNotNull { shell.byKey(it) }
+        var drag: LibDragLayer? = null
+        val sv = panel(labelView(shown(title)).apply { textSize = 20f }, View(ctx), wrap = { sv ->
+            LibDragLayer(ctx, sv).also { drag = it; it.addView(sv, FrameLayout.LayoutParams(-1, -2)) }
+        })
+        val layer = drag ?: return
+        sv.removeAllViews()
+        sv.addView(appsGrid(apps, layer) { a -> libAppMenu(a) })
+        layer.onDrop = { from, to ->
+            val shownKeys = apps.map { it.key }
+            // The two apps exchange places; apps not listed here (hidden ones) keep a place after them.
+            val keys = AppCategories.swapped(shownKeys, from, to) + libAppOrder()[title].orEmpty().filter { it !in shownKeys }
+            saveLibAppOrder(libAppOrder() + (title to keys))
+            val y = sv.scrollY
+            sv.post { // after this touch is done: the panel handling it is replaced
+                closeOverlay()
+                refreshLibrary()
+                openLibGroup(title, y) // reopen with the new order, where the user was
+            }
+        }
+        // Drag an app out of the panel: the folder fades away and the app can be dropped on any folder tile.
+        layer.onEscape = { i, x, y -> apps.getOrNull(i)?.let { startEscape(it, x, y) } }
+        layer.onEscapedMove = { x, y -> moveEscape(x, y) }
+        layer.onEscapedDrop = { x, y, dropped -> endEscape(title, x, y, dropped) }
+        if (scrollY > 0) sv.post { sv.scrollTo(0, scrollY) }
+    }
+
+    // ---------- App Library: an app dragged out of an open folder ----------
+
+    private var escapeApp: AppEntry? = null
+    private var escapeGhost: ImageView? = null
+    private var escapeX = 0f
+    private var escapeY = 0f
+
+    /** Scrolls the library while the app is held near the top or bottom of the screen. */
+    private val escapeScroll = object : Runnable {
+        override fun run() {
+            if (escapeGhost == null) return
+            val h = root.height
+            val step = when {
+                escapeY < h * 0.15f -> -shell.dp(10f).toInt()
+                escapeY > h * 0.85f -> shell.dp(10f).toInt()
+                else -> 0
+            }
+            if (step != 0) { libraryScroll?.scrollBy(0, step); libDrag?.highlight(libDrag?.indexAtScreen(escapeX, escapeY) ?: -1) }
+            root.postOnAnimation(this)
+        }
+    }
+
+    private fun startEscape(a: AppEntry, rawX: Float, rawY: Float) {
+        escapeApp = a
+        // The panel stays attached (it still owns this touch) but disappears.
+        overlay?.animate()?.alpha(0f)?.setDuration(150)?.start()
+        val size = shell.dp(64f).toInt()
+        escapeGhost = ImageView(ctx).apply {
+            setImageBitmap(icons.bitmap(a))
+            scaleX = 1.1f; scaleY = 1.1f
+            elevation = shell.dp(8f)
+        }.also { root.addView(it, FrameLayout.LayoutParams(size, size)) }
+        moveEscape(rawX, rawY)
+        root.postOnAnimation(escapeScroll)
+    }
+
+    private fun moveEscape(rawX: Float, rawY: Float) {
+        val g = escapeGhost ?: return
+        escapeX = rawX; escapeY = rawY
+        val r = IntArray(2); root.getLocationOnScreen(r)
+        g.x = rawX - r[0] - g.width / 2f
+        g.y = rawY - r[1] - g.height / 2f
+        libDrag?.highlight(libDrag?.indexAtScreen(rawX, rawY) ?: -1)
+    }
+
+    /** Drop on a folder tile = move the app there; anywhere else = nothing changes. */
+    private fun endEscape(from: String, rawX: Float, rawY: Float, dropped: Boolean) {
+        val a = escapeApp
+        val i = if (dropped) libDrag?.indexAtScreen(rawX, rawY) ?: -1 else -1
+        val target = groups.getOrNull(i)?.title
+        root.removeCallbacks(escapeScroll)
+        escapeGhost?.let { root.removeView(it) }
+        escapeGhost = null; escapeApp = null
+        libDrag?.highlight(-1)
+        // Finish after this touch event: the panel being removed is the one delivering it.
+        root.post {
+            closeOverlay()
+            if (a != null && target != null && target != from) moveAppToFolder(a, target)
+        }
     }
 
     /** Last tile: create your own App Library folder. */
@@ -1349,14 +1499,17 @@ class IosUi(private val shell: Shell) : HomeUi {
 
     // ---------- App Library: app menu + the user's own folders ----------
 
-    private fun libAppMenu(a: AppEntry) {
-        val folders = libFolders()
-        val inFolder = folders.firstOrNull { a.key in it.keys }
+    private fun libAppMenu(a: AppEntry): android.app.Dialog {
+        val inFolder = buildGroups().firstOrNull { a.key in it.keys }?.title
         val opts = ArrayList<Pair<String, () -> Unit>>()
         opts += "Add to Home Screen" to { if (!addToHome(a)) shell.toast("Already on Home Screen") }
         opts += "Move to folder…" to { moveToLibFolder(a) }
-        if (inFolder != null) opts += "Remove from \"${inFolder.title}\"" to {
-            saveLibFolders(folders.map { if (it === inFolder) LibGroup(it.title, it.keys - a.key) else it })
+        if (inFolder != null) opts += "Remove from \"${shown(inFolder)}\"" to {
+            // Out of every folder; still in search, and "Move to folder…" puts it back.
+            closeOverlay()
+            saveLibMoved(libMoved() + (a.key to AppCategories.NO_FOLDER))
+            saveLibFolders(libFolders().map { LibGroup(it.title, it.keys - a.key) })
+            shell.toast("${a.label} isn't in a folder now. Find it with search.")
         }
         opts += "Hide app" to {
             // Leaves no trace on screen; seen again only with the hidden-apps PIN.
@@ -1365,29 +1518,82 @@ class IosUi(private val shell: Shell) : HomeUi {
             shell.toast("${a.label} hidden")
         }
         opts += "App info" to { launcherApps.startAppDetailsActivity(a.component, a.user, null, null) }
-        shell.menu(a.label, opts.map { it.first }.toTypedArray()) { opts[it].second() }
+        return shell.menu(a.label, opts.map { it.first }.toTypedArray()) { opts[it].second() }
     }
 
-    private fun libFolders(): List<LibGroup> = try {
-        val arr = org.json.JSONArray(prefs.iosLibFolders ?: "[]")
-        (0 until arr.length()).mapNotNull { i ->
-            val o = arr.optJSONObject(i) ?: return@mapNotNull null
-            val ks = o.optJSONArray("ks")
-            LibGroup(o.optString("n").ifBlank { return@mapNotNull null }, (0 until (ks?.length() ?: 0)).map { ks!!.getString(it) })
+    private fun libFolders(): List<LibGroup> {
+        val saved = try {
+            val arr = org.json.JSONArray(prefs.iosLibFolders ?: "[]")
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val ks = o.optJSONArray("ks")
+                LibGroup(o.optString("n").ifBlank { return@mapNotNull null }, (0 until (ks?.length() ?: 0)).map { ks!!.getString(it) })
+            }
+        } catch (e: Exception) {
+            emptyList()
         }
+        // Older versions (and old backups) allowed a folder named like a built-in one, e.g. "Work": rename it
+        // once, since folders are told apart by name. Written straight to prefs: this runs while rendering.
+        val fixed = AppCategories.uniqueTitles(saved, AppCategories.builtIn + AppCategories.builtIn.map { shown(it) })
+        if (fixed != saved) prefs.iosLibFolders = foldersJson(fixed)
+        return fixed
+    }
+
+    private fun foldersJson(list: List<LibGroup>) = org.json.JSONArray().apply {
+        list.forEach { g -> put(org.json.JSONObject().put("n", g.title).put("ks", org.json.JSONArray(g.keys))) }
+    }.toString()
+
+    private fun libMoved(): Map<String, String> = try {
+        val o = org.json.JSONObject(prefs.iosLibMoved ?: "{}")
+        o.keys().asSequence().associateWith { o.getString(it) }
+    } catch (e: Exception) {
+        emptyMap()
+    }
+
+    /**
+     * Saves only; the caller re-renders (via saveLibFolders). Entries for apps not visible right now are kept:
+     * a paused work profile or a backup restored before reinstalling must not lose its folder choices.
+     */
+    private fun saveLibMoved(map: Map<String, String>) {
+        prefs.iosLibMoved = org.json.JSONObject(map).toString()
+    }
+
+    private fun saveLibFolders(list: List<LibGroup>) {
+        prefs.iosLibFolders = foldersJson(list)
+        refreshLibrary()
+    }
+
+    private fun libOrder(): List<String> = try {
+        val arr = org.json.JSONArray(prefs.iosLibOrder ?: "[]")
+        (0 until arr.length()).map { arr.getString(it) }
     } catch (e: Exception) {
         emptyList()
     }
 
-    private fun saveLibFolders(list: List<LibGroup>) {
-        prefs.iosLibFolders = org.json.JSONArray().apply {
-            list.forEach { g -> put(org.json.JSONObject().put("n", g.title).put("ks", org.json.JSONArray(g.keys))) }
-        }.toString()
+    private fun libAppOrder(): Map<String, List<String>> = try {
+        val o = org.json.JSONObject(prefs.iosLibAppOrder ?: "{}")
+        o.keys().asSequence().associateWith { k -> o.getJSONArray(k).let { a -> (0 until a.length()).map { a.getString(it) } } }
+    } catch (e: Exception) {
+        emptyMap()
+    }
+
+    private fun saveLibAppOrder(map: Map<String, List<String>>) {
+        prefs.iosLibAppOrder = org.json.JSONObject(map.mapValues { org.json.JSONArray(it.value) }).toString()
+    }
+
+    private fun saveLibOrder(titles: List<String>) {
+        prefs.iosLibOrder = org.json.JSONArray(titles).toString()
+    }
+
+    /** Rebuild the App Library after an edit, staying where the user was scrolled. */
+    private fun refreshLibrary() {
+        keepLibraryScroll = libraryScroll?.scrollY ?: 0
         libraryCache = null
         render()
     }
 
-    private fun askName(title: String, initial: String, onOk: (String) -> Unit) {
+    /** [own] = a name this folder may take even though it's reserved (a built-in going back to its own title). */
+    private fun askName(title: String, initial: String, own: String? = null, onOk: (String) -> Unit) {
         val input = EditText(ctx).apply {
             setText(initial); isSingleLine = true; hint = "Folder name"
             val p = shell.dp(24f).toInt(); setPadding(p, p / 2, p, p / 2)
@@ -1398,7 +1604,7 @@ class IosUi(private val shell: Shell) : HomeUi {
                 val n = input.text.toString().trim()
                 when {
                     n.isEmpty() -> {}
-                    libFolders().any { it.title.equals(n, true) } && !n.equals(initial, true) -> shell.toast("A folder named \"$n\" already exists")
+                    takenNames().any { it.equals(n, true) } && !n.equals(initial, true) && !n.equals(own, true) -> shell.toast("A folder named \"$n\" already exists")
                     else -> onOk(n)
                 }
             }
@@ -1412,43 +1618,134 @@ class IosUi(private val shell: Shell) : HomeUi {
         }
     }
 
-    /** Multi-select apps for a custom folder; picked apps leave any other custom folder. */
+    /**
+     * Full-screen picker for one of your folders: every app with its icon, the folder it's in now, and a tick.
+     * Ticked apps move here (leaving any other folder); unticked ones that were here end up in no folder.
+     */
     private fun pickLibFolderApps(name: String) {
         val apps = shell.apps.filter { it.key !in prefs.hidden }.sortedBy { it.label.lowercase() }
-        val folders = libFolders()
-        val current = folders.firstOrNull { it.title == name }?.keys?.toSet() ?: emptySet()
-        val checked = BooleanArray(apps.size) { apps[it].key in current }
-        android.app.AlertDialog.Builder(ctx, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Apps in \"$name\"")
-            .setMultiChoiceItems(apps.map { it.label }.toTypedArray(), checked) { _, i, on -> checked[i] = on }
-            .setPositiveButton("Done") { _, _ ->
-                val chosen = apps.filterIndexed { i, _ -> checked[i] }.map { it.key }
-                saveLibFolders(libFolders().map { g ->
-                    if (g.title == name) LibGroup(g.title, chosen) else LibGroup(g.title, g.keys - chosen.toSet())
-                })
-            }
-            .setNegativeButton("Cancel", null).show()
-    }
-
-    private fun moveToLibFolder(a: AppEntry) {
-        val folders = libFolders()
-        val names = folders.map { it.title } + "New folder…"
-        shell.menu("Move ${a.label} to", names.toTypedArray()) { w ->
-            fun moveInto(target: String) = saveLibFolders(libFolders().map { g ->
-                if (g.title == target) LibGroup(g.title, (g.keys - a.key) + a.key) else LibGroup(g.title, g.keys - a.key)
+        val current = libFolders().firstOrNull { it.title == name }?.keys?.toSet() ?: emptySet()
+        // Where each app is now, so ticking one plainly means moving it here.
+        val folderOf = buildGroups().filter { it.title != name }.flatMap { g -> g.keys.map { it to shown(g.title) } }.toMap()
+        fun closePicker() {
+            ctx.window.insetsController?.hide(android.view.WindowInsets.Type.ime())
+            closeOverlay()
+        }
+        val page = AppGridPicker.build(
+            ctx, { shell.dp(it).toInt() }, name, apps,
+            initial = apps.map { it.key }.filter { it in current },
+            icon = { android.graphics.drawable.BitmapDrawable(ctx.resources, icons.bitmap(it)) },
+            caption = { a -> if (a.key in current) "This folder" else folderOf[a.key] ?: "No folder" },
+            onCancel = { closePicker() },
+        ) { pickedList ->
+            closePicker()
+            val picked = pickedList.toSet()
+            // Hidden apps aren't listed, so they can't be "unticked": they stay in this folder.
+            val chosen = apps.map { it.key }.filter { it in picked } + current.filter { it in prefs.hidden }
+            // Unticked apps that were listed leave the folder; apps not installed right now keep their place.
+            val dropped = current.filter { k -> apps.any { it.key == k } } - chosen.toSet()
+            saveLibMoved(libMoved() - chosen.toSet() + dropped.associateWith { AppCategories.NO_FOLDER })
+            saveLibFolders(libFolders().map { g ->
+                if (g.title == name) LibGroup(g.title, chosen) else LibGroup(g.title, g.keys - chosen.toSet())
             })
-            if (w < folders.size) moveInto(folders[w].title) else newLibFolder { moveInto(it) }
+        }
+        closeOverlay()
+        root.addView(page, FrameLayout.LayoutParams(-1, -1))
+        overlay = page // Back and Home close it like other overlays (nothing saved)
+    }
+
+    /** Any folder is a target: the user's own and the built-in groups (even empty ones), minus where it is now. */
+    private fun moveToLibFolder(a: AppEntry) {
+        val custom = libFolders().map { it.title }
+        val current = buildGroups().firstOrNull { a.key in it.keys }?.title
+        val targets = (custom + (AppCategories.builtIn - libDeleted())).filter { it != current }
+        shell.pickFrom("Move ${a.label} to", (targets.map { shown(it) } + "New folder…").toTypedArray()) { w ->
+            if (w < targets.size) moveAppToFolder(a, targets[w]) else newLibFolder { moveAppToFolder(a, it) }
         }
     }
 
-    private fun libFolderMenu(name: String) {
-        shell.menu(name, arrayOf("Rename", "Add or remove apps", "Delete folder")) { w ->
-            when (w) {
-                0 -> askName("Rename folder", name) { n -> saveLibFolders(libFolders().map { if (it.title == name) LibGroup(n, it.keys) else it }) }
-                1 -> pickLibFolderApps(name)
-                2 -> saveLibFolders(libFolders().filterNot { it.title == name }) // apps return to their categories
+    private fun moveAppToFolder(a: AppEntry, target: String) {
+        closeOverlay() // an open group panel would still list the app in its old place
+        val toCustom = libFolders().any { it.title == target }
+        // A custom folder wins over a move, so leaving one means clearing it; a move is only kept for built-ins.
+        saveLibMoved(if (toCustom) libMoved() - a.key else libMoved() + (a.key to target))
+        saveLibFolders(libFolders().map { g ->
+            if (g.title == target) LibGroup(g.title, (g.keys - a.key) + a.key) else LibGroup(g.title, g.keys - a.key)
+        })
+        shell.toast("Moved to \"${shown(target)}\"")
+    }
+
+    /** Every folder: rename and delete; your own folders also pick their apps. */
+    private fun libFolderMenu(name: String): android.app.Dialog {
+        if (libFolders().none { it.title == name }) {
+            return shell.menu(shown(name), arrayOf("Rename", "Delete folder")) { w ->
+                if (w == 0) askName("Rename folder", shown(name), own = name) { n ->
+                    // Built-ins keep their identity (category, order, moves); only the name shown changes.
+                    saveLibNames(if (n == name) libNames() - name else libNames() + (name to n))
+                    refreshLibrary()
+                } else confirmDeleteFolder(name)
             }
         }
+        return shell.menu(name, arrayOf("Rename", "Add or remove apps", "Delete folder")) { w ->
+            when (w) {
+                0 -> askName("Rename folder", name) { n ->
+                    // Keep its place and app order; drop anything left from an old folder that had the new name.
+                    saveLibOrder(libOrder().filter { it != n }.map { if (it == name) n else it })
+                    val apps = libAppOrder()[name]
+                    saveLibAppOrder(libAppOrder() - name - n + (if (apps != null) mapOf(n to apps) else emptyMap()))
+                    saveLibFolders(libFolders().map { if (it.title == name) LibGroup(n, it.keys) else it })
+                }
+                1 -> pickLibFolderApps(name)
+                2 -> confirmDeleteFolder(name)
+            }
+        }
+    }
+
+    /** The name a folder shows: built-ins can be renamed without changing what they are. */
+    private fun shown(title: String) = libNames()[title] ?: title
+
+    /** Names a new or renamed folder can't use: every shown name, and every built-in's own title. */
+    private fun takenNames() = libFolders().map { it.title } + AppCategories.builtIn + AppCategories.builtIn.map { shown(it) }
+
+    private fun libNames(): Map<String, String> = try {
+        val o = org.json.JSONObject(prefs.iosLibNames ?: "{}")
+        o.keys().asSequence().associateWith { o.getString(it) }
+    } catch (e: Exception) {
+        emptyMap()
+    }
+
+    private fun saveLibNames(map: Map<String, String>) {
+        prefs.iosLibNames = org.json.JSONObject(map).toString()
+    }
+
+    /** Deleting a folder never uninstalls anything: its apps are just in no folder (search still finds them). */
+    private fun confirmDeleteFolder(name: String) {
+        val keys = groups.firstOrNull { it.title == name }?.keys.orEmpty()
+        confirmRemove("Delete \"${shown(name)}\"?", "Delete folder") {
+            val mine = libFolders().firstOrNull { it.title == name }
+            if (mine != null) {
+                // Its apps (hidden ones too) are in no folder now; its place and app order go with it.
+                saveLibMoved(libMoved() + (keys + mine.keys).associateWith { AppCategories.NO_FOLDER })
+                saveLibOrder(libOrder() - name)
+                saveLibAppOrder(libAppOrder() - name)
+                saveLibFolders(libFolders().filterNot { it.title == name })
+            } else {
+                saveLibDeleted(libDeleted() + name)
+                refreshLibrary()
+            }
+            if (keys.isNotEmpty()) shell.toast("Folder deleted. Its apps are still installed; find them with search.")
+        }
+    }
+
+    private fun libDeleted(): Set<String> = try {
+        val arr = org.json.JSONArray(prefs.iosLibDeleted ?: "[]")
+        (0 until arr.length()).map { arr.getString(it) }.toSet()
+    } catch (e: Exception) {
+        emptySet()
+    }
+
+    private fun saveLibDeleted(titles: Set<String>) {
+        prefs.iosLibDeleted = org.json.JSONArray(titles.toList()).toString()
     }
 
     // ---------- widgets ----------
@@ -1502,6 +1799,11 @@ class IosUi(private val shell: Shell) : HomeUi {
         SettingRow.Toggle("Dock", "Up to ${IosLayout.DOCK_MAX} apps at the bottom", prefs.iosDock) { prefs.iosDock = it; relayout() },
         SettingRow.Section("App Library"),
         SettingRow.Toggle("App Library", "Last page with apps grouped by category", prefs.iosAppLibrary) { prefs.iosAppLibrary = it; libraryCache = null; render() },
+        SettingRow.Action("Restore deleted folders") {
+            val gone = libDeleted()
+            if (gone.isEmpty()) shell.toast("No built-in folders are deleted")
+            else { saveLibDeleted(emptySet()); refreshLibrary(); shell.toast("Restored ${gone.joinToString { shown(it) }}") }
+        },
         SettingRow.Toggle("Today View", "Widgets page to the left of your first home page", prefs.iosToday) { prefs.iosToday = it; render() },
         SettingRow.Section("Widgets"),
         SettingRow.Action("Add widget") { shell.closeSettings(); addWidget() },
@@ -1543,6 +1845,14 @@ class IosUi(private val shell: Shell) : HomeUi {
     )
 
     companion object {
+        /** App Library / Today View backdrop: at least this dark (0..1) and blurred (dp), and always more than home. */
+        private const val SIDE_DIM = 0.45f
+        private const val SIDE_DIM_NO_BLUR = 0.62f
+        private const val SIDE_EXTRA_DIM = 0.2f
+        private const val SIDE_MAX_DIM = 0.8f
+        private const val SIDE_BLUR_DP = 30f
+        private const val SIDE_EXTRA_BLUR_DP = 15f
+
         private const val TAG_WIGGLE = "wiggle"
         private const val TAG_WIGGLE_WIDE = "wiggle-wide"
     }

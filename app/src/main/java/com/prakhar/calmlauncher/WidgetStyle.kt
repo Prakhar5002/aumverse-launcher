@@ -272,7 +272,8 @@ class WidgetFrame(
     context: Context,
     /** True in edit mode: touches go to the home screen (exit editing, drag), not to the widget. */
     private val editing: () -> Boolean = { false },
-    private val onLongPress: () -> Unit,
+    /** Null when a parent handles the hold itself (e.g. the Today View's drag layer). */
+    private val onLongPress: (() -> Unit)?,
 ) : FrameLayout(context) {
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var downX = 0f
@@ -283,7 +284,7 @@ class WidgetFrame(
         fired = true
         parent?.requestDisallowInterceptTouchEvent(true) // the page shouldn't slide under the menu
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-        onLongPress()
+        onLongPress?.invoke()
     }
 
     override fun onDetachedFromWindow() {
@@ -295,7 +296,10 @@ class WidgetFrame(
     // takes the touch), so a tap, swipe or scroll always cancels the pending long-press.
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> { downX = ev.x; downY = ev.y; fired = false; removeCallbacks(press); postDelayed(press, ViewConfiguration.getLongPressTimeout().toLong()) }
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.x; downY = ev.y; fired = false; removeCallbacks(press)
+                if (onLongPress != null) postDelayed(press, ViewConfiguration.getLongPressTimeout().toLong())
+            }
             MotionEvent.ACTION_MOVE -> if (abs(ev.x - downX) > slop || abs(ev.y - downY) > slop) removeCallbacks(press)
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> removeCallbacks(press)
         }

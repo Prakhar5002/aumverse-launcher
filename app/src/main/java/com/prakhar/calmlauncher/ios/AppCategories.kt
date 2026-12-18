@@ -3,18 +3,16 @@ package com.prakhar.calmlauncher.ios
 import android.content.pm.ApplicationInfo
 
 /** Input for App Library grouping (built from AppEntry + ApplicationInfo by the UI). */
-data class LibApp(val key: String, val label: String, val category: Int, val installedAt: Long, val isWork: Boolean)
+data class LibApp(val key: String, val label: String, val category: Int, val isWork: Boolean)
 
 data class LibGroup(val title: String, val keys: List<String>)
 
 /**
  * iOS-style App Library groups from Android's own app categories. Fixed order; empty groups omitted.
- * "Recently Added" (last 14 days, newest first, max 8) repeats apps that also appear in their category.
+ * An app is in at most one group (so there's no "Recently Added", which would repeat apps shown elsewhere);
+ * apps the user took out of every folder are in none, and are found through search.
  */
 object AppCategories {
-    private const val RECENT_WINDOW_MS = 14L * 24 * 60 * 60 * 1000
-    private const val RECENT_MAX = 8
-
     private val order: List<Pair<String, Set<Int>>> = listOf(
         "Social" to setOf(ApplicationInfo.CATEGORY_SOCIAL),
         "Entertainment" to setOf(ApplicationInfo.CATEGORY_AUDIO, ApplicationInfo.CATEGORY_VIDEO, ApplicationInfo.CATEGORY_IMAGE),
@@ -25,29 +23,92 @@ object AppCategories {
         "Accessibility" to setOf(ApplicationInfo.CATEGORY_ACCESSIBILITY),
     )
 
+    private const val WORK = "Work"
+    private const val OTHER = "Other"
+
+    /** [moved] value for an app the user took out of every folder. */
+    const val NO_FOLDER = ""
+
+    /** Every automatic group, in display order. Apps can be moved into any of them (empty ones included). */
+    val builtIn: List<String> = order.map { it.first } + WORK + OTHER
+
     /**
-     * [custom] = the user's own App Library folders (shown right after "Recently Added", even when empty).
-     * Apps filed in a custom folder leave the automatic categories; keys of uninstalled apps are dropped.
+     * [custom] = the user's own App Library folders (shown first, even when empty).
+     * [moved] = app key → built-in group the user moved it to (overrides Android's category), or [NO_FOLDER].
+     * [deleted] = built-in groups the user deleted: their apps (now and future) are in no folder.
+     * An app lands in at most one group: a custom folder first (the earliest one, if saved data lists it twice),
+     * then a move, then its own category (work apps → "Work", unknown → "Other"). Keys of uninstalled apps are dropped.
      */
-    fun group(apps: List<LibApp>, now: Long, custom: List<LibGroup> = emptyList()): List<LibGroup> {
+    fun group(
+        apps: List<LibApp>,
+        custom: List<LibGroup> = emptyList(),
+        moved: Map<String, String> = emptyMap(),
+        deleted: Set<String> = emptySet(),
+    ): List<LibGroup> {
         val out = ArrayList<LibGroup>()
-        val recent = apps.filter { !it.isWork && now - it.installedAt in 0..RECENT_WINDOW_MS }
-            .sortedByDescending { it.installedAt }.take(RECENT_MAX).map { it.key }
-        if (recent.isNotEmpty()) out += LibGroup("Recently Added", recent)
         val present = apps.associateBy { it.key }
-        val mine = custom.map { g -> LibGroup(g.title, g.keys.filter { it in present }.sortedBy { present[it]!!.label.lowercase() }) }
-        out += mine
-        val filed = mine.flatMap { it.keys }.toSet()
-        val personal = apps.filterNot { it.isWork || it.key in filed }
-        val known = order.flatMap { it.second }.toSet()
-        for ((title, cats) in order) {
-            val keys = personal.filter { it.category in cats }.sortedBy { it.label.lowercase() }.map { it.key }
+        val filed = HashSet<String>()
+        for (g in custom) {
+            val keys = g.keys.filter { it in present && filed.add(it) } // add() is false for an app already filed
+            out += LibGroup(g.title, keys.sortedBy { present[it]!!.label.lowercase() })
+        }
+        val byTitle = apps.filterNot { it.key in filed }.groupBy { a ->
+            val m = moved[a.key]
+            if (m == NO_FOLDER) NO_FOLDER else m?.takeIf { it in builtIn } ?: when {
+                a.isWork -> WORK
+                else -> order.firstOrNull { a.category in it.second }?.first ?: OTHER
+            }
+        }
+        for (title in builtIn - deleted) {
+            val keys = byTitle[title].orEmpty().sortedBy { it.label.lowercase() }.map { it.key }
             if (keys.isNotEmpty()) out += LibGroup(title, keys)
         }
-        val work = apps.filter { it.isWork && it.key !in filed }.sortedBy { it.label.lowercase() }.map { it.key }
-        if (work.isNotEmpty()) out += LibGroup("Work", work)
-        val other = personal.filter { it.category !in known }.sortedBy { it.label.lowercase() }.map { it.key }
-        if (other.isNotEmpty()) out += LibGroup("Other", other)
         return out
+    }
+
+    /**
+     * The user's drag-and-drop order: groups named in [order] come first, in that order; the rest (e.g. a
+     * folder made after the last drag) keep their default order after them.
+     */
+    fun ordered(groups: List<LibGroup>, order: List<String>): List<LibGroup> {
+        val pos = order.withIndex().associate { it.value to it.index }
+        return groups.withIndex()
+            .sortedWith(compareBy({ pos[it.value.title] ?: Int.MAX_VALUE }, { it.index }))
+            .map { it.value }
+    }
+
+    /**
+     * New saved order after dropping the tile at [from] onto [to]: the two swap places. Folders not on screen
+     * (e.g. empty built-ins) stay in the list, after the shown ones, so they have a place when they fill up again.
+     */
+    fun reorder(shown: List<String>, from: Int, to: Int, saved: List<String>): List<String> =
+        (swapped(shown, from, to) + saved + builtIn).distinct()
+
+    /** [list] with the items at [a] and [b] exchanged (drag one onto the other); out-of-range indices change nothing. */
+    fun <T> swapped(list: List<T>, a: Int, b: Int): List<T> {
+        if (a !in list.indices || b !in list.indices || a == b) return list
+        return list.toMutableList().apply { this[a] = list[b]; this[b] = list[a] }
+    }
+
+    /** Apps inside each group in the user's dragged order; apps not in the saved list follow, A to Z. */
+    fun arranged(groups: List<LibGroup>, appOrder: Map<String, List<String>>): List<LibGroup> = groups.map { g ->
+        val saved = appOrder[g.title] ?: return@map g
+        val pos = saved.withIndex().associate { it.value to it.index }
+        LibGroup(g.title, g.keys.withIndex().sortedWith(compareBy({ pos[it.value] ?: Int.MAX_VALUE }, { it.index })).map { it.value })
+    }
+
+    /**
+     * Gives each custom folder a name no other folder has (case-insensitive), adding " 2", " 3"… where a name is
+     * [reserved] (a built-in folder's) or already used by an earlier custom folder. Unchanged list if all are unique.
+     */
+    fun uniqueTitles(custom: List<LibGroup>, reserved: Collection<String>): List<LibGroup> {
+        val used = reserved.map { it.lowercase() }.toMutableSet()
+        return custom.map { g ->
+            var title = g.title
+            var n = 2
+            while (title.lowercase() in used) title = "${g.title} ${n++}"
+            used += title.lowercase()
+            if (title == g.title) g else LibGroup(title, g.keys)
+        }
     }
 }

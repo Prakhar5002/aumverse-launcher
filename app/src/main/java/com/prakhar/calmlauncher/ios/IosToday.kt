@@ -46,11 +46,22 @@ class IosToday(private val ctx: Activity, private val shell: Shell) {
         orientation = LinearLayout.VERTICAL
         setPadding(px(m.side), px(20f), px(m.side), px(40f))
     }
-    val view: ScrollView = ScrollView(ctx).apply {
+    private val scroll: ScrollView = ScrollView(ctx).apply {
         isVerticalScrollBarEnabled = false
         isFillViewport = true
         addView(column, ViewGroup.LayoutParams(-1, -2))
     }
+    /** Hold a widget for its menu; keep moving to drag it to another widget's place. */
+    private val drag = LibDragLayer(ctx, scroll).apply { addView(scroll, FrameLayout.LayoutParams(-1, -1)) }
+    val view: View get() = drag
+    val scrollY: Int get() = scroll.scrollY
+    /** The hold fired: the pager must stop treating this touch as a swipe. */
+    var onArm: (() -> Unit)?
+        get() = drag.onArm
+        set(v) { drag.onArm = v }
+
+    /** Home or Back mid-drag: drop it without saving. */
+    fun cancelDrag() = drag.cancel()
 
     private enum class Size { SMALL, MEDIUM, LARGE }
 
@@ -62,6 +73,7 @@ class IosToday(private val ctx: Activity, private val shell: Shell) {
 
     fun refresh() {
         column.removeAllViews()
+        drag.clearHolds()
         battery = null
         // Drop widgets that no longer exist (app uninstalled etc.).
         val mgr = AppWidgetManager.getInstance(ctx)
@@ -79,8 +91,12 @@ class IosToday(private val ctx: Activity, private val shell: Shell) {
             pendingSmall?.let { addRow(listOf(it)) }
             pendingSmall = null
         }
+        val tiles = ArrayList<View>()
+        val tileItems = ArrayList<String>()
         for (item in alive) {
             val (v, size) = build(item) ?: continue
+            tiles += v; tileItems += item
+            drag.onHold(v) { holdMenu(item, v) }
             if (size == Size.SMALL) {
                 val first = pendingSmall
                 if (first == null) pendingSmall = v else { addRow(listOf(first, v)); pendingSmall = null }
@@ -90,6 +106,12 @@ class IosToday(private val ctx: Activity, private val shell: Shell) {
             }
         }
         flushSmall()
+        drag.tiles = tiles
+        drag.onDrop = { from, to ->
+            // The two widgets exchange places; everything else (even saved items that didn't show) stays put.
+            items = AppCategories.swapped(alive, alive.indexOf(tileItems[from]), alive.indexOf(tileItems[to]))
+            drag.post { refresh() } // rebuild after this touch is done
+        }
         // iOS has an "Edit" button at the bottom of the Today View.
         column.addView(TextView(ctx).apply {
             text = "Edit"; setTextColor(Color.WHITE); textSize = 15f; typeface = semibold
@@ -149,7 +171,7 @@ class IosToday(private val ctx: Activity, private val shell: Shell) {
                 ctx.startActivity(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALENDAR).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             } catch (e: Exception) { shell.toast("No calendar app") }
         }
-        setOnLongClickListener { removeItem("date"); true }
+
     }
 
     /** iOS battery widget: green ring on glass with a big percentage. */
@@ -185,7 +207,7 @@ class IosToday(private val ctx: Activity, private val shell: Shell) {
             val p = px(m.tile * 0.1f); setPadding(p, p, p, p)
             addView(ring, FrameLayout.LayoutParams(px(m.tile * 0.36f), px(m.tile * 0.36f), Gravity.TOP or Gravity.START))
             addView(pct, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START))
-            setOnLongClickListener { removeItem("battery"); true }
+
         }
 
         init { update() }
@@ -217,8 +239,7 @@ class IosToday(private val ctx: Activity, private val shell: Shell) {
         val info = AppWidgetManager.getInstance(ctx).getAppWidgetInfo(id) ?: return null
         val size = when (shell.prefs.widgetSizes[id]) { "s" -> Size.SMALL; "m" -> Size.MEDIUM; "l" -> Size.LARGE; else -> sizeOf(info) }
         val host = shell.widgetHost.createView(ctx.applicationContext, id, info)
-        lateinit var box: WidgetFrame
-        box = WidgetFrame(ctx) { widgetMenu(id, info, box) }
+        val box = WidgetFrame(ctx, onLongPress = null) // the drag layer handles the hold (menu or drag)
         box.apply {
             addView(host, FrameLayout.LayoutParams(-1, -1))
             val saved = WidgetStyle.decode(shell.prefs.widgetStyles[id])
@@ -256,12 +277,12 @@ class IosToday(private val ctx: Activity, private val shell: Shell) {
                 1 -> {
                     val list = items.filter { it.startsWith("w:") }
                     if (list.isEmpty()) { shell.toast("Add an Android widget first"); return@menu }
-                    shell.menu("Resize widget", list.map { label(it) }.toTypedArray()) { i -> list.getOrNull(i)?.let { resizeItem(it) } }
+                    shell.pickFrom("Resize widget", list.map { label(it) }.toTypedArray()) { i -> list.getOrNull(i)?.let { resizeItem(it) } }
                 }
                 2 -> {
                     val list = items
                     if (list.isEmpty()) return@menu
-                    shell.menu("Remove widget", list.map { label(it) }.toTypedArray()) { i -> list.getOrNull(i)?.let { removeItem(it) } }
+                    shell.pickFrom("Remove widget", list.map { label(it) }.toTypedArray()) { i -> list.getOrNull(i)?.let { removeItem(it) } }
                 }
                 3 -> {
                     val ids = items.filter { it.startsWith("w:") }.mapNotNull { it.removePrefix("w:").toIntOrNull() }
@@ -274,8 +295,15 @@ class IosToday(private val ctx: Activity, private val shell: Shell) {
         }
     }
 
+    /** The hold's menu: an Android widget's own menu, or Remove for the built-in ones. */
+    private fun holdMenu(item: String, v: View): android.app.Dialog? {
+        val id = item.removePrefix("w:").toIntOrNull()?.takeIf { item.startsWith("w:") } ?: return removeItem(item)
+        val info = AppWidgetManager.getInstance(ctx).getAppWidgetInfo(id) ?: return null
+        return widgetMenu(id, info, v)
+    }
+
     /** Long-press on a Today widget: its settings, size, or remove. */
-    private fun widgetMenu(id: Int, info: AppWidgetProviderInfo, box: View) {
+    private fun widgetMenu(id: Int, info: AppWidgetProviderInfo, box: View): android.app.Dialog =
         shell.menu(shell.widgetName(info), arrayOf("Widget settings", "Remove widget")) { which ->
             if (which == 1) { removeItem("w:$id"); return@menu }
             val canReconfigure = info.configure != null && info.widgetFeatures and AppWidgetProviderInfo.WIDGET_FEATURE_RECONFIGURABLE != 0
@@ -288,7 +316,6 @@ class IosToday(private val ctx: Activity, private val shell: Shell) {
                 onClose = { refresh() },
             ).show()
         }
-    }
 
     private fun resizeItem(item: String) {
         val id = item.removePrefix("w:").toIntOrNull() ?: return
@@ -303,7 +330,7 @@ class IosToday(private val ctx: Activity, private val shell: Shell) {
         }
     }
 
-    private fun removeItem(item: String) {
+    private fun removeItem(item: String): android.app.Dialog =
         shell.menu(label(item), arrayOf("Remove widget", "Cancel")) { which ->
             if (which != 0) return@menu
             item.removePrefix("w:").toIntOrNull()?.takeIf { item.startsWith("w:") }?.let { shell.widgetHost.deleteAppWidgetId(it) }
@@ -314,7 +341,6 @@ class IosToday(private val ctx: Activity, private val shell: Shell) {
             }
             refresh()
         }
-    }
 
     private fun glass(r: Float) = LayerDrawable(arrayOf(
         GradientDrawable().apply { cornerRadius = r; setColor(Color.argb(150, 28, 30, 38)); setStroke(px(1f), Color.argb(70, 255, 255, 255)) },

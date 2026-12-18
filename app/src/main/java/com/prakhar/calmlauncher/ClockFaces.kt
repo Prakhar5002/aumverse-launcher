@@ -150,6 +150,12 @@ class LcdClockView(context: Context) : android.widget.FrameLayout(context) {
     var color: Int
         get() = seg.color
         set(v) { seg.color = v; seg.invalidate() }
+    /** Digit thickness and width multipliers (see [SevenSegmentView]). */
+    var thickness: Float
+        get() = seg.thickness
+        set(v) { seg.thickness = v }
+    var stretch = 1f
+        set(v) { field = v; seg.widthScale = v; requestLayout() }
     private val d = resources.displayMetrics.density
 
     init { addView(seg) }
@@ -160,7 +166,7 @@ class LcdClockView(context: Context) : android.widget.FrameLayout(context) {
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val w = minOf((270 * d * scale).toInt(), avail(widthMeasureSpec))
+        val w = minOf((270 * d * scale * stretch).toInt(), avail(widthMeasureSpec))
         super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
     }
 }

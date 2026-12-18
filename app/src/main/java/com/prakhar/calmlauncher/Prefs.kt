@@ -31,7 +31,38 @@ class Prefs(context: Context) {
         get() = safe(emptySet()) { sp.getStringSet(MINDFUL, emptySet()) }!!.toSet()
         set(v) = sp.edit().putStringSet(MINDFUL, v).apply()
 
-    var autoKeyboard by bool("auto_keyboard", true)
+    var autoKeyboard by bool("auto_keyboard", false)
+    /** The first-run "Choose your home" card was answered (or skipped because the launcher was already set up). */
+    var onboarded by bool("onboarded", false)
+    /** The first-run card is showing: if Android rebuilds the screen meanwhile, show it again. */
+    var welcomePending by bool("welcome_pending", false)
+    /**
+     * Version 1.2.2 changed several Minimal defaults. Users updating from an older version keep what they had:
+     * every setting they never touched is written with its old default, once. New installs skip this.
+     */
+    fun keepPreviousDefaults(swipeNone: String, rightCorner: String, clockLayoutTop: Int) {
+        if (safe(true) { sp.getBoolean(DEFAULTS_V2, false) }) return
+        val ed = sp.edit()
+        fun keep(key: String, put: () -> Unit) { if (!sp.contains(key)) put() }
+        keep("clock_style") { ed.putInt("clock_style", 0) }                       // Stacked (now Flip)
+        keep("minimal_wallpaper") { ed.putBoolean("minimal_wallpaper", false) }   // black home (now wallpaper)
+        keep("minimal_wallpaper_dim") { ed.putInt("minimal_wallpaper_dim", 60) }
+        keep("minimal_wallpaper_blur") { ed.putInt("minimal_wallpaper_blur", 0) } // there was no blur
+        keep("icon_size") { ed.putInt("icon_size", 100) }
+        keep("drawer_grid") { ed.putInt("drawer_grid", 0) }                       // list (now grid)
+        keep("auto_keyboard") { ed.putBoolean("auto_keyboard", true) }
+        keep("corner_right") { ed.putString("corner_right", rightCorner) }        // Focus mode (now Camera)
+        keep("swipe_left") { ed.putString("swipe_left", swipeNone) }              // unset used to do nothing
+        keep("swipe_right") { ed.putString("swipe_right", swipeNone) }
+        keep("clock_top") { ed.putInt("clock_top", clockLayoutTop) }              // clock where the layout puts it
+        ed.putBoolean(DEFAULTS_V2, true).apply()
+    }
+
+    /** A new install starts on the current defaults: nothing to keep from an older version. */
+    fun markDefaultsCurrent() = sp.edit().putBoolean(DEFAULTS_V2, true).apply()
+
+    /** Nothing saved yet: a brand-new install (read before anything else writes). */
+    fun isFresh(): Boolean = safe(false) { sp.all.isEmpty() }
     /** 0 = off, 1 = white (themed), 2 = original colour. Default: original (testing). */
     var iconMode by int("icon_mode", 2)
     var showBattery by bool("show_battery", true)
@@ -63,8 +94,13 @@ class Prefs(context: Context) {
     /** Index into FONT_FAMILIES / SIZES in MainActivity. */
     var font by int("font", 1)
     var textSize by int("text_size", 1)
-    /** 0 = Stacked, 1 = Classic, 2 = Words. */
-    var clockStyle by int("clock_style", 0)
+    /** Index into MainActivity.CLOCK_STYLES (0 = Stacked, 4 = Flip…; the retired 2 = Words reads as Stacked). */
+    var clockStyle: Int
+        get() = safe(4) { sp.getInt("clock_style", 4) }.let { if (it == 2) 0 else it } // Words was removed → Stacked; default Flip
+        set(v) = sp.edit().putInt("clock_style", v).apply()
+    /** Clock digits: thickness (font weight 100–900; 0 = the style's own) and width (percent, 100 = normal). */
+    var clockWeight by int("clock_weight", 0)
+    var clockStretch by int("clock_stretch", 100)
 
     /** Active home UI: "minimal" (default) or "ios". Unknown values fall back to minimal. */
     var uiStyle: String
@@ -96,6 +132,16 @@ class Prefs(context: Context) {
     var iosWallpaperBlur by int("ios_wallpaper_blur", 0)
     /** User's own App Library folders: JSON [{"n":name,"ks":[keys]}]. */
     var iosLibFolders by string("ios_lib_folders")
+    /** Apps the user moved between built-in App Library groups: JSON {key: group title}. */
+    var iosLibMoved by string("ios_lib_moved")
+    /** App Library folder order from drag and drop: JSON [titles]. */
+    var iosLibOrder by string("ios_lib_order")
+    /** App order inside App Library folders from drag and drop: JSON {title: [keys]}. */
+    var iosLibAppOrder by string("ios_lib_app_order")
+    /** Built-in App Library folders the user deleted: JSON [titles]. */
+    var iosLibDeleted by string("ios_lib_deleted")
+    /** New names the user gave built-in App Library folders: JSON {built-in title: name}. */
+    var iosLibNames by string("ios_lib_names")
     /** App keys the iOS UI has already seen, so it can tell a fresh install from an app removed from home. */
     var iosKnown: Set<String>
         get() = safe(emptySet()) { sp.getStringSet("ios_known", emptySet()) }!!.toSet()
@@ -105,7 +151,7 @@ class Prefs(context: Context) {
     var homeSpacing by int("home_spacing", 3)
     var homeAlphaBar by bool("home_alpha_bar", true)
     /** Minimal: show the phone wallpaper behind home (dimmed) instead of plain black. */
-    var minimalWallpaper by bool("minimal_wallpaper", false)
+    var minimalWallpaper by bool("minimal_wallpaper", true)
     /** Clock size on Minimal home, percent (auto-fit may still shrink it to keep apps on screen). */
     var clockScale by int("clock_scale", 100)
     /** Clock block offset on Minimal home, dp (clamped to the free space when applied). */
@@ -116,7 +162,7 @@ class Prefs(context: Context) {
     var favX by int("fav_x", 0)
     var favTop by int("fav_top", -1)
     /** App icon size for home apps and the list layout, percent. */
-    var iconSize by int("icon_size", 100)
+    var iconSize by int("icon_size", 120)
     var showRecents by bool("show_recents", true)
     /** Animations on (default) or off to save battery / GPU work. */
     var animations by bool("animations", true)
@@ -126,7 +172,9 @@ class Prefs(context: Context) {
     var recentApps: List<String>
         get() = safe("") { sp.getString("recent_apps", "") }.orEmpty().split('\n').filter { it.isNotEmpty() }
         set(v) = sp.edit().putString("recent_apps", v.joinToString("\n")).apply()
-    var minimalWallpaperDim by int("minimal_wallpaper_dim", 60)
+    var minimalWallpaperDim by int("minimal_wallpaper_dim", 45)
+    /** Minimal home wallpaper blur in dp (0 = off). Needs Android cross-window blur support. */
+    var minimalWallpaperBlur by int("minimal_wallpaper_blur", 12)
     /** Focus mode keeps the screen on always (true) or only while charging (false). */
     var focusAlwaysOn by bool("focus_always_on", true)
     /** Strict lock = Android app pinning (also blocks Recents; Android asks to confirm every time). */
@@ -146,7 +194,7 @@ class Prefs(context: Context) {
         get() = safe("") { sp.getString(FOCUS_WIDGETS, "") }.orEmpty().split(',').mapNotNull { it.toIntOrNull() }
         set(v) = sp.edit().putString(FOCUS_WIDGETS, v.joinToString(",")).apply()
     /** App list layout: 0 = list, 4 or 5 = grid with that many columns. */
-    var drawerGrid by int("drawer_grid", 0)
+    var drawerGrid by int("drawer_grid", 4)
     /** Corner button actions (see CornerAction in MainActivity); "app:<key>" opens that app. */
     var cornerLeft by string("corner_left")
     var cornerRight by string("corner_right")
@@ -169,8 +217,9 @@ class Prefs(context: Context) {
     // ---- backup / restore ----
     fun export(): String = JSONObject()
         .put("app", "calm-launcher").put("version", 1)
-        .put("settings", dump(sp, skip = PRIVATE_KEYS))
-        .put("counts", dump(counts, skip = emptySet()))
+        // Hidden apps leave no trace: not in lists, layouts, recents or launch counts.
+        .put("settings", dump(sp, skip = PRIVATE_KEYS, hidden = hidden))
+        .put("counts", dump(counts, skip = hidden, hidden = hidden))
         .toString(2)
 
     /** Throws on a file that isn't a Calm backup, so the caller can show an error. */
@@ -182,10 +231,11 @@ class Prefs(context: Context) {
         dropLegacy() // an old backup may bring retired settings back
     }
 
-    private fun dump(p: SharedPreferences, skip: Set<String>): JSONObject {
+    private fun dump(p: SharedPreferences, skip: Set<String>, hidden: Set<String>): JSONObject {
         val out = JSONObject()
-        for ((k, v) in p.all) {
+        for ((k, raw) in p.all) {
             if (k in skip) continue
+            val v = BackupScrub.value(raw, hidden) ?: continue
             val e = JSONObject()
             when (v) {
                 is String -> e.put("s", v)
@@ -243,9 +293,24 @@ class Prefs(context: Context) {
     var hiddenPin by string(HIDDEN_PIN)
     /** Wrong PIN attempts in a row, and the time (ms) until which PIN entry is locked; survive app restarts. */
     var hiddenFails by int(HIDDEN_FAILS, 0)
-    var hiddenLockUntil: Long
-        get() = safe(null) { sp.getString(HIDDEN_LOCK_UNTIL, null) }?.toLongOrNull() ?: 0L
-        set(v) = sp.edit().putString(HIDDEN_LOCK_UNTIL, v.toString()).apply()
+    /** Start a PIN lockout of [ms]. Saved as "wall-clock end|boot count|elapsed-time end". */
+    fun lockHidden(ms: Long, boot: Int) = sp.edit().putString(HIDDEN_LOCK_UNTIL,
+        "${System.currentTimeMillis() + ms}|$boot|${android.os.SystemClock.elapsedRealtime() + ms}").apply()
+
+    fun clearHiddenLock() = sp.edit().remove(HIDDEN_LOCK_UNTIL).apply()
+
+    /**
+     * Milliseconds of PIN lockout left. Within the same boot the phone's uptime clock is used, so changing the
+     * date/time can't end it early; after a restart it falls back to the wall clock.
+     */
+    fun hiddenLockLeft(boot: Int): Long {
+        val parts = (safe(null) { sp.getString(HIDDEN_LOCK_UNTIL, null) } ?: return 0L).split('|')
+        val wall = parts.getOrNull(0)?.toLongOrNull() ?: return 0L
+        val sameBoot = parts.getOrNull(1)?.toIntOrNull() == boot
+        val elapsed = parts.getOrNull(2)?.toLongOrNull()
+        return if (sameBoot && elapsed != null) elapsed - android.os.SystemClock.elapsedRealtime()
+        else wall - System.currentTimeMillis()
+    }
 
     private fun string(key: String) = object : kotlin.properties.ReadWriteProperty<Any?, String?> {
         override fun getValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>): String? = safe(null) { sp.getString(key, null) }
@@ -256,6 +321,7 @@ class Prefs(context: Context) {
     companion object {
         fun normalizeStyle(raw: String?): String = if (raw == "ios") "ios" else "minimal"
         private const val FAV = "favourites"
+        private const val DEFAULTS_V2 = "defaults_v2"
         private const val HIDDEN = "hidden"
         private const val MINDFUL = "mindful"
         private const val WIDGETS = "widgets"

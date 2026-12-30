@@ -22,7 +22,7 @@ sealed class Row {
     data class SettingsSearch(val query: String) : Row()
     data class Contact(val name: String, val uri: Uri) : Row()
     data class Web(val query: String) : Row()
-    /** "AumVerse Launcher settings" (search for launcher / aumverse / home screen). */
+    /** "AumVex settings" (search for launcher / aumverse / home screen). */
     object LauncherSettings : Row()
     /** Letter heading in the A–Z list (not clickable). */
     data class Header(val letter: String) : Row()

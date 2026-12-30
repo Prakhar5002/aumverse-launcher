@@ -68,6 +68,9 @@ class IosUi(private val shell: Shell) : HomeUi {
     private var jiggle = false
     private val wiggles = ArrayList<ValueAnimator>()
     private var groups: List<LibGroup> = emptyList()
+    /** Holds the App Library's Recents tile so it can be refreshed alone when Home shows again. */
+    private var recentsSlot: FrameLayout? = null
+    private var recentsShown: List<String> = emptyList()
 
     // sizes (px)
     private var gridHPx = 0
@@ -247,6 +250,7 @@ class IosUi(private val shell: Shell) : HomeUi {
         val day = java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_YEAR)
         if (todayDay != -1 && day != todayDay) today?.refresh() else today?.updateBattery()
         todayDay = day
+        refreshRecentsTile()
     }
 
     override fun onHomePressed() {
@@ -256,8 +260,13 @@ class IosUi(private val shell: Shell) : HomeUi {
         closeOverlay()
         if (jiggle) stopJiggle()
         if (::pager.isInitialized) {
-            pager.setPage(homeFirst)
-            pager.post { pager.setPage(homeFirst) } // render() (from stopJiggle) re-posts the old page; land on page 1 after it
+            // Coming back from an app the launcher isn't on screen yet: jump, so it doesn't appear on the old page
+            // (e.g. App Library) and slide across. Home pressed while already here keeps the slide.
+            val animate = ctx.hasWindowFocus()
+            pager.setPage(homeFirst, animate)
+            if (!animate) applyBackdrop() // home's own dim/blur from the first frame
+            // render() (from stopJiggle) re-posts the old page; land on page 1 after it (without restarting the slide).
+            pager.post { if (pager.page != homeFirst) { pager.setPage(homeFirst, animate); if (!animate) applyBackdrop() } }
         }
     }
 
@@ -477,13 +486,16 @@ class IosUi(private val shell: Shell) : HomeUi {
         return IosLayout.seed(cols, rows, dockKeys, favs, others)
     }
 
-    /** Uninstalls leave; fresh installs join the last page (if enabled). Paused work profiles keep their cells. */
+    /**
+     * Uninstalls leave; fresh installs join the last page (if enabled). Paused work profiles keep their cells, and so
+     * does an app that is still installed but briefly missing from the list (it is being updated).
+     */
     private fun reconcile() {
         var l = layout ?: return
         val present = shell.apps.map { it.key }.toSet()
         val liveSerials = present.map { it.substringAfterLast('#') }.toSet()
         for (k in l.allAppKeys()) {
-            if (k !in present && k.substringAfterLast('#') in liveSerials) l = l.withoutApp(k)
+            if (k !in present && k.substringAfterLast('#') in liveSerials && !stillInstalled(k)) l = l.withoutApp(k)
         }
         val known = prefs.iosKnown
         val fresh = shell.apps.filter { it.key !in known }
@@ -501,6 +513,19 @@ class IosUi(private val shell: Shell) : HomeUi {
     }
 
     private fun save() { layout?.let { prefs.iosLayout = it.toJson() } }
+
+    private fun stillInstalled(key: String): Boolean = try {
+        val um = ctx.getSystemService(android.os.UserManager::class.java)
+        val user = um.getUserForSerialNumber(key.substringAfterLast('#').toLong())
+        user != null && launcherApps.isPackageEnabled(key.substringBefore('/'), user)
+    } catch (e: Exception) {
+        false
+    }
+
+    override fun onKeysRenamed() {
+        libraryCache = null
+        if (layout != null) layout = IosLayout.fromJson(prefs.iosLayout) ?: layout
+    }
 
     // ---------- rendering ----------
 
@@ -1100,7 +1125,7 @@ class IosUi(private val shell: Shell) : HomeUi {
                         1 -> { layout = layout?.removedFromHome(app.key); save(); render() }
                         2 -> prefs.mindful = if (mindful) prefs.mindful - app.key else prefs.mindful + app.key
                         3 -> launcherApps.startAppDetailsActivity(app.component, app.user, null, null)
-                        4 -> try { ctx.startActivity(Intent(Intent.ACTION_DELETE, Uri.fromParts("package", app.component.packageName, null))) } catch (e: Exception) {}
+                        4 -> shell.uninstall(app)
                     }
                 }
             }
@@ -1187,11 +1212,15 @@ class IosUi(private val shell: Shell) : HomeUi {
             imeOptions = EditorInfo.IME_ACTION_DONE
         }
         val grid = appsGrid(apps) { a ->
-            shell.menu(a.label, arrayOf("Move to Home Screen", "App info")) { w ->
-                if (w == 0) {
-                    val page = (pager.page - homeFirst).coerceIn(0, (layout?.pages?.size ?: 1) - 1)
-                    layout = layout?.removeFromFolder(f.id, a.key, Pos(page, -1, -1)); save(); closeOverlay(); render()
-                } else launcherApps.startAppDetailsActivity(a.component, a.user, null, null)
+            shell.menu(a.label, arrayOf("Move to Home Screen", "App info", "Uninstall")) { w ->
+                when (w) {
+                    0 -> {
+                        val page = (pager.page - homeFirst).coerceIn(0, (layout?.pages?.size ?: 1) - 1)
+                        layout = layout?.removeFromFolder(f.id, a.key, Pos(page, -1, -1)); save(); closeOverlay(); render()
+                    }
+                    1 -> launcherApps.startAppDetailsActivity(a.component, a.user, null, null)
+                    2 -> shell.uninstall(a)
+                }
             }
         }
         panel(name, grid, onClose = {
@@ -1249,7 +1278,8 @@ class IosUi(private val shell: Shell) : HomeUi {
             setPadding(0, 0, 0, shell.dp(24f).toInt())
         }
         // iOS-style search capsule: centred icon + label on frosted glass (tinted dark enough for bright wallpapers).
-        col.addView(LinearLayout(ctx).apply {
+        // Like iOS it stays put while the folders scroll under it, blurred (Android 12+), so it floats above them.
+        val capsule = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             background = searchGlass()
@@ -1263,14 +1293,17 @@ class IosUi(private val shell: Shell) : HomeUi {
                 setShadowLayer(3f, 0f, 1f, Color.argb(90, 0, 0, 0))
             })
             setOnClickListener { openIosSearch(IosSearch.Mode.LIBRARY) }
-        }, LinearLayout.LayoutParams(-1, shell.dp(46f).toInt()).apply {
-            // iOS: 46pt tall, same side margin as the tiles, ~32pt above the first row.
-            topMargin = shell.dp(20f).toInt(); bottomMargin = shell.dp(32f).toInt()
-            leftMargin = px(m.side); rightMargin = px(m.side)
-        })
+        }
+        // iOS: 46pt tall, same side margin as the tiles, ~32pt above the first row (kept as room at the top).
+        val capTop = shell.dp(20f).toInt()
+        val capH = shell.dp(46f).toInt()
+        col.addView(View(ctx), LinearLayout.LayoutParams(-1, capTop + capH + shell.dp(32f).toInt()))
         // Category tiles, then a "New Folder" tile at the end (keeps the iOS spacing under the search bar).
         val folderTiles = groups.map { libraryTile(it, m) }
-        val tiles: List<View> = folderTiles + newFolderTile(m)
+        // Recents comes first and stays first: it isn't one of the draggable folders.
+        recentsShown = if (prefs.iosLibRecents) recentKeys() else emptyList()
+        recentsSlot = if (recentsShown.isEmpty()) null else FrameLayout(ctx).apply { addView(recentsTile(recentsShown, m)) }
+        val tiles: List<View> = listOfNotNull(recentsSlot) + folderTiles + newFolderTile(m)
         tiles.chunked(2).forEach { pair ->
             val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; setPadding(px(m.side), 0, px(m.side), 0) }
             pair.forEachIndexed { i, v ->
@@ -1290,6 +1323,30 @@ class IosUi(private val shell: Shell) : HomeUi {
             drag.post { refreshLibrary() } // rebuild after this touch is done (the layer handling it gets replaced)
         }
         drag.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+        val glass = FrameLayout(ctx).apply {
+            clipToOutline = true
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(v: View, o: android.graphics.Outline) = o.setRoundRect(0, 0, v.width, v.height, v.height / 2f)
+            }
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            // What's under the capsule, blurred: the scrolling folders drawn again, offset to the capsule's spot.
+            val under = object : View(ctx) {
+                override fun onDraw(c: android.graphics.Canvas) {
+                    val g = parent as? View ?: return
+                    c.translate(-g.left.toFloat(), -(g.top + scroll.scrollY).toFloat())
+                    col.draw(c)
+                }
+            }
+            under.setRenderEffect(android.graphics.RenderEffect.createBlurEffect(shell.dp(22f), shell.dp(22f), android.graphics.Shader.TileMode.CLAMP))
+            glass.addView(under, FrameLayout.LayoutParams(-1, -1))
+            scroll.setOnScrollChangeListener { _, _, _, _, _ -> under.invalidate() }
+            col.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> under.invalidate() }
+        }
+        glass.addView(capsule, FrameLayout.LayoutParams(-1, -1))
+        drag.addView(glass, FrameLayout.LayoutParams(-1, capH).apply {
+            topMargin = capTop; leftMargin = px(m.side); rightMargin = px(m.side)
+        })
         return drag
     }
 
@@ -1302,7 +1359,12 @@ class IosUi(private val shell: Shell) : HomeUi {
     }
 
     /** iOS App Library tile: 3 large icons + a quad of minis that opens the whole group. */
-    private fun libraryTile(g: LibGroup, m: LibraryMetrics): View {
+    private fun libraryTile(
+        g: LibGroup,
+        m: LibraryMetrics,
+        onOpen: () -> Unit = { openLibGroup(g.title) },
+        onHold: () -> android.app.Dialog = { libFolderMenu(g.title) },
+    ): View {
         val d = ctx.resources.displayMetrics.density
         fun px(v: Float) = (v * d).toInt()
         val apps = g.keys.mapNotNull { shell.byKey(it) }
@@ -1333,7 +1395,7 @@ class IosUi(private val shell: Shell) : HomeUi {
                 }
                 quad.addView(r, LinearLayout.LayoutParams(-2, -2).apply { if (ri == 1) topMargin = miniGap })
             }
-            quad.setOnClickListener { openLibGroup(g.title) }
+            quad.setOnClickListener { onOpen() }
             slots += quad
         }
         while (slots.size < 4) slots += View(ctx) // every tile is the same 2×2 square, like iOS
@@ -1344,14 +1406,59 @@ class IosUi(private val shell: Shell) : HomeUi {
         }
         tile.addView(box, LinearLayout.LayoutParams(px(m.tile), px(m.tile)))
         tile.addView(libLabel(shown(g.title)), LinearLayout.LayoutParams(-1, -2))
-        libDrag?.onHold(tile) { libFolderMenu(g.title) }
+        libDrag?.onHold(tile) { onHold() }
         // Tap the tile's empty space or its name: open the folder (an empty folder of yours: pick its apps).
-        val open = View.OnClickListener { if (apps.isNotEmpty()) openLibGroup(g.title) else if (libFolders().any { it.title == g.title }) pickLibFolderApps(g.title) }
+        val open = View.OnClickListener { if (apps.isNotEmpty()) onOpen() else if (libFolders().any { it.title == g.title }) pickLibFolderApps(g.title) }
         box.setOnClickListener(open); tile.setOnClickListener(open)
         return tile
     }
 
 
+
+    // ---------- App Library: Recents ----------
+
+    /** New installs (newest first), then the latest and most-opened apps; never hidden ones. See [LibRecents]. */
+    private fun recentKeys(): List<String> {
+        val visible = shell.apps.filter { it.key !in prefs.hidden }.map { it.key }.toSet()
+        val installedAt = HashMap<String, Long>()
+        val um = ctx.getSystemService(android.os.UserManager::class.java)
+        for (user in um.userProfiles) {
+            val serial = um.getSerialNumberForUser(user)
+            val infos = try { launcherApps.getActivityList(null, user) } catch (e: Exception) { emptyList() }
+            for (info in infos) {
+                val key = "${info.componentName.flattenToShortString()}#$serial"
+                if (key in visible) installedAt[key] = info.firstInstallTime
+            }
+        }
+        return LibRecents.keys(installedAt, prefs.recentApps, prefs.allCounts(), System.currentTimeMillis())
+    }
+
+    private fun recentsTile(keys: List<String>, m: LibraryMetrics): View =
+        libraryTile(LibGroup(LibRecents.TITLE, keys), m, onOpen = { openRecents() }, onHold = { recentsMenu() })
+
+    /** After an app was opened (Home shows again), redraw just the Recents tile if its apps changed. */
+    private fun refreshRecentsTile() {
+        if (libraryCache == null || !prefs.iosLibRecents) return // not built yet, or off: nothing to update
+        val keys = recentKeys()
+        if (keys == recentsShown) return
+        val slot = recentsSlot
+        if (slot == null || keys.isEmpty()) { refreshLibrary(); return } // the tile appears or goes: full rebuild
+        recentsShown = keys
+        val d = ctx.resources.displayMetrics.density
+        slot.removeAllViews()
+        slot.addView(recentsTile(keys, LibraryMetrics.forWidth(ctx.resources.displayMetrics.widthPixels / d)))
+    }
+
+    private fun openRecents() {
+        val apps = recentKeys().mapNotNull { shell.byKey(it) }
+        panel(labelView(LibRecents.TITLE).apply { textSize = 20f }, appsGrid(apps) { a -> libAppMenu(a) })
+    }
+
+    private fun recentsMenu(): android.app.Dialog = shell.menu(LibRecents.TITLE, arrayOf("Remove Recents")) {
+        prefs.iosLibRecents = false
+        refreshLibrary()
+        shell.toast("Recents removed. Turn it back on in Settings.")
+    }
 
     private fun showHidden() {
         val hidden = prefs.hidden
@@ -1361,12 +1468,16 @@ class IosUi(private val shell: Shell) : HomeUi {
             setTextColor(Color.argb(200, 255, 255, 255)); textSize = 15f; gravity = Gravity.CENTER
             setPadding(shell.dp(16f).toInt(), shell.dp(24f).toInt(), shell.dp(16f).toInt(), shell.dp(24f).toInt())
         } else appsGrid(apps) { a ->
-            shell.menu(a.label, arrayOf("Unhide", "App info")) { w ->
-                if (w == 0) {
-                    prefs.hidden = prefs.hidden - a.key
-                    closeOverlay(); shell.hiddenChanged()
-                    shell.toast("${a.label} is visible again")
-                } else launcherApps.startAppDetailsActivity(a.component, a.user, null, null)
+            shell.menu(a.label, arrayOf("Unhide", "App info", "Uninstall")) { w ->
+                when (w) {
+                    0 -> {
+                        prefs.hidden = prefs.hidden - a.key
+                        closeOverlay(); shell.hiddenChanged()
+                        shell.toast("${a.label} is visible again")
+                    }
+                    1 -> launcherApps.startAppDetailsActivity(a.component, a.user, null, null)
+                    2 -> shell.uninstall(a)
+                }
             }
         }
         panel(labelView("Hidden").apply { textSize = 20f }, content)
@@ -1475,7 +1586,7 @@ class IosUi(private val shell: Shell) : HomeUi {
                     text = "＋"; setTextColor(Color.argb(220, 255, 255, 255)); textSize = 40f; gravity = Gravity.CENTER
                 }, FrameLayout.LayoutParams(-1, -1))
                 setOnClickListener { newLibFolder() }
-                // Secret: hold for 3 s → PIN → hidden apps. A normal tap still makes a folder; scrolling cancels.
+                // Secret: hold for 1.5 s → PIN → hidden apps. A normal tap still makes a folder; scrolling cancels.
                 val slop = android.view.ViewConfiguration.get(ctx).scaledTouchSlop
                 var downX = 0f; var downY = 0f; var fired = false
                 val secret = Runnable {
@@ -1485,7 +1596,7 @@ class IosUi(private val shell: Shell) : HomeUi {
                 }
                 setOnTouchListener { v, ev ->
                     when (ev.actionMasked) {
-                        android.view.MotionEvent.ACTION_DOWN -> { downX = ev.x; downY = ev.y; fired = false; v.isPressed = true; v.postDelayed(secret, 3000) }
+                        android.view.MotionEvent.ACTION_DOWN -> { downX = ev.x; downY = ev.y; fired = false; v.isPressed = true; v.postDelayed(secret, com.prakhar.calmlauncher.HOLD_MS) }
                         android.view.MotionEvent.ACTION_MOVE -> if (kotlin.math.abs(ev.x - downX) > slop || kotlin.math.abs(ev.y - downY) > slop) { v.removeCallbacks(secret); v.isPressed = false }
                         android.view.MotionEvent.ACTION_UP -> { v.removeCallbacks(secret); if (v.isPressed && !fired) v.performClick(); v.isPressed = false }
                         android.view.MotionEvent.ACTION_CANCEL -> { v.removeCallbacks(secret); v.isPressed = false }
@@ -1518,6 +1629,7 @@ class IosUi(private val shell: Shell) : HomeUi {
             shell.toast("${a.label} hidden")
         }
         opts += "App info" to { launcherApps.startAppDetailsActivity(a.component, a.user, null, null) }
+        opts += "Uninstall" to { shell.uninstall(a) }
         return shell.menu(a.label, opts.map { it.first }.toTypedArray()) { opts[it].second() }
     }
 
@@ -1592,8 +1704,12 @@ class IosUi(private val shell: Shell) : HomeUi {
         render()
     }
 
-    /** [own] = a name this folder may take even though it's reserved (a built-in going back to its own title). */
-    private fun askName(title: String, initial: String, own: String? = null, onOk: (String) -> Unit) {
+    /**
+     * [own] = a name this folder may take even though it's reserved (a built-in going back to its own title).
+     * [onRevive] = called with a built-in's title when the name is one that's hidden now (empty or deleted),
+     * instead of refusing a name the user can't see; without it such names are refused as before.
+     */
+    private fun askName(title: String, initial: String, own: String? = null, onRevive: ((String, String) -> Unit)? = null, onOk: (String) -> Unit) {
         val input = EditText(ctx).apply {
             setText(initial); isSingleLine = true; hint = "Folder name"
             val p = shell.dp(24f).toInt(); setPadding(p, p / 2, p, p / 2)
@@ -1602,8 +1718,12 @@ class IosUi(private val shell: Shell) : HomeUi {
             .setTitle(title).setView(input)
             .setPositiveButton("OK") { _, _ ->
                 val n = input.text.toString().trim()
+                val hidden = if (onRevive != null && n.isNotEmpty()) {
+                    AppCategories.hiddenBuiltIn(n, buildGroups().map { it.title }, ::shown)
+                } else null
                 when {
                     n.isEmpty() -> {}
+                    hidden != null && libFolders().none { it.title.equals(n, true) } -> onRevive!!(hidden, n)
                     takenNames().any { it.equals(n, true) } && !n.equals(initial, true) && !n.equals(own, true) -> shell.toast("A folder named \"$n\" already exists")
                     else -> onOk(n)
                 }
@@ -1612,10 +1732,35 @@ class IosUi(private val shell: Shell) : HomeUi {
     }
 
     private fun newLibFolder(then: ((String) -> Unit)? = null) {
-        askName("New folder", "") { name ->
+        askName("New folder", "", onRevive = { title, typed ->
+            // Same name as a built-in that's hidden (empty or deleted): bring that one back, no second folder.
+            reviveBuiltIn(title, typed)
+            refreshLibrary()
+            if (then != null) then(title) else pickLibFolderApps(title)
+        }) { name ->
             saveLibFolders(libFolders() + LibGroup(name, emptyList()))
             if (then != null) then(name) else pickLibFolderApps(name)
         }
+    }
+
+    /** Un-delete built-in [title] and show it under the name the user typed (its own title drops any rename). */
+    private fun reviveBuiltIn(title: String, typed: String) {
+        saveLibDeleted(libDeleted() - title)
+        saveLibNames(if (typed.equals(title, true)) libNames() - title else libNames() + (title to typed))
+    }
+
+    /**
+     * Your folder [custom] renamed to a built-in's name while that built-in is hidden: it becomes that built-in,
+     * keeping its apps, place and app order (folders are told apart by name, so two can't share one).
+     */
+    private fun adoptBuiltIn(custom: String, title: String, typed: String) {
+        val mine = libFolders().firstOrNull { it.title == custom } ?: return
+        reviveBuiltIn(title, typed)
+        saveLibMoved(libMoved() + mine.keys.associateWith { title })
+        saveLibOrder(AppCategories.renamedInOrder(libOrder(), groups.map { it.title }, custom, title))
+        val apps = libAppOrder()[custom]
+        saveLibAppOrder(libAppOrder() - custom - title + (if (apps != null) mapOf(title to apps) else emptyMap()))
+        saveLibFolders(libFolders().filterNot { it.title == custom })
     }
 
     /**
@@ -1624,7 +1769,10 @@ class IosUi(private val shell: Shell) : HomeUi {
      */
     private fun pickLibFolderApps(name: String) {
         val apps = shell.apps.filter { it.key !in prefs.hidden }.sortedBy { it.label.lowercase() }
-        val current = libFolders().firstOrNull { it.title == name }?.keys?.toSet() ?: emptySet()
+        val mine = libFolders().any { it.title == name }
+        // A built-in's apps are whatever lands in it now (its category plus moves); a custom folder's are saved.
+        val current = (if (mine) libFolders().firstOrNull { it.title == name }?.keys
+            else buildGroups().firstOrNull { it.title == name }?.keys)?.toSet() ?: emptySet()
         // Where each app is now, so ticking one plainly means moving it here.
         val folderOf = buildGroups().filter { it.title != name }.flatMap { g -> g.keys.map { it to shown(g.title) } }.toMap()
         fun closePicker() {
@@ -1632,7 +1780,7 @@ class IosUi(private val shell: Shell) : HomeUi {
             closeOverlay()
         }
         val page = AppGridPicker.build(
-            ctx, { shell.dp(it).toInt() }, name, apps,
+            ctx, { shell.dp(it).toInt() }, shown(name), apps,
             initial = apps.map { it.key }.filter { it in current },
             icon = { android.graphics.drawable.BitmapDrawable(ctx.resources, icons.bitmap(it)) },
             caption = { a -> if (a.key in current) "This folder" else folderOf[a.key] ?: "No folder" },
@@ -1644,10 +1792,16 @@ class IosUi(private val shell: Shell) : HomeUi {
             val chosen = apps.map { it.key }.filter { it in picked } + current.filter { it in prefs.hidden }
             // Unticked apps that were listed leave the folder; apps not installed right now keep their place.
             val dropped = current.filter { k -> apps.any { it.key == k } } - chosen.toSet()
-            saveLibMoved(libMoved() - chosen.toSet() + dropped.associateWith { AppCategories.NO_FOLDER })
-            saveLibFolders(libFolders().map { g ->
-                if (g.title == name) LibGroup(g.title, chosen) else LibGroup(g.title, g.keys - chosen.toSet())
-            })
+            if (mine) {
+                saveLibMoved(libMoved() - chosen.toSet() + dropped.associateWith { AppCategories.NO_FOLDER })
+                saveLibFolders(libFolders().map { g ->
+                    if (g.title == name) LibGroup(g.title, chosen) else LibGroup(g.title, g.keys - chosen.toSet())
+                })
+            } else {
+                // Built-in: a move puts an app here; a custom folder would win over the move, so ticked apps leave those.
+                saveLibMoved(libMoved() + chosen.associateWith { name } + dropped.associateWith { AppCategories.NO_FOLDER })
+                saveLibFolders(libFolders().map { g -> LibGroup(g.title, g.keys - chosen.toSet()) })
+            }
         }
         closeOverlay()
         root.addView(page, FrameLayout.LayoutParams(-1, -1))
@@ -1678,17 +1832,21 @@ class IosUi(private val shell: Shell) : HomeUi {
     /** Every folder: rename and delete; your own folders also pick their apps. */
     private fun libFolderMenu(name: String): android.app.Dialog {
         if (libFolders().none { it.title == name }) {
-            return shell.menu(shown(name), arrayOf("Rename", "Delete folder")) { w ->
-                if (w == 0) askName("Rename folder", shown(name), own = name) { n ->
-                    // Built-ins keep their identity (category, order, moves); only the name shown changes.
-                    saveLibNames(if (n == name) libNames() - name else libNames() + (name to n))
-                    refreshLibrary()
-                } else confirmDeleteFolder(name)
+            return shell.menu(shown(name), arrayOf("Rename", "Add or remove apps", "Delete folder")) { w ->
+                when (w) {
+                    0 -> askName("Rename folder", shown(name), own = name) { n ->
+                        // Built-ins keep their identity (category, order, moves); only the name shown changes.
+                        saveLibNames(if (n == name) libNames() - name else libNames() + (name to n))
+                        refreshLibrary()
+                    }
+                    1 -> pickLibFolderApps(name)
+                    2 -> confirmDeleteFolder(name)
+                }
             }
         }
         return shell.menu(name, arrayOf("Rename", "Add or remove apps", "Delete folder")) { w ->
             when (w) {
-                0 -> askName("Rename folder", name) { n ->
+                0 -> askName("Rename folder", name, onRevive = { title, typed -> adoptBuiltIn(name, title, typed) }) { n ->
                     // Keep its place and app order; drop anything left from an old folder that had the new name.
                     saveLibOrder(libOrder().filter { it != n }.map { if (it == name) n else it })
                     val apps = libAppOrder()[name]
@@ -1824,6 +1982,9 @@ class IosUi(private val shell: Shell) : HomeUi {
             shell.menu("Swipe down on App Library", arrayOf("Search", "Notifications")) { prefs.iosSwipeLibraryShade = it == 1; shell.openSettings() }
         },
         SettingRow.Nav("Suggested apps", prefs.iosSuggested.size.let { if (it == 0) "Off · pick up to 10 for search" else "$it in search" }) { pickSuggestedApps() },
+        SettingRow.Toggle("Recents in App Library", "New installs first, then apps you open lately and most", prefs.iosLibRecents) {
+            prefs.iosLibRecents = it; refreshLibrary()
+        },
         SettingRow.Nav("New apps go to", if (prefs.iosNewAppsToHome) "Home Screen" else "App Library only") {
             shell.menu("New apps go to", arrayOf("Home Screen", "App Library only")) { prefs.iosNewAppsToHome = it == 0; shell.openSettings() }
         },

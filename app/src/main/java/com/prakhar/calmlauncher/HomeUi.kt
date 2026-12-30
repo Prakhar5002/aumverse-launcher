@@ -31,6 +31,8 @@ interface Shell {
     fun byKey(key: String?): AppEntry?
     fun launch(app: AppEntry)
     fun appMenu(app: AppEntry)
+    /** System uninstall screen; work-profile apps open App info instead (the launcher can't remove them). */
+    fun uninstall(app: AppEntry)
     fun openAppList()
     fun openSearch()
     fun openSettings()
@@ -69,6 +71,8 @@ interface HomeUi {
     fun onPause() {}
     fun onStop() {}
     fun onAppsChanged() {}
+    /** Saved settings were rewritten because apps changed their launcher activity: reload anything held in memory. */
+    fun onKeysRenamed() {}
     fun onDotsChanged() {}
     /** true = handled (closed an overlay). On plain home return false: Back must never leave the launcher. */
     fun onBack(): Boolean = false

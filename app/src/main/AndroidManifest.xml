@@ -40,7 +40,7 @@
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
-        android:label="AumVerse Launcher"
+        android:label="AumVex"
         android:supportsRtl="false"
         android:theme="@style/Calm">
 
@@ -78,7 +78,7 @@
         <service
             android:name=".LockService"
             android:exported="true"
-            android:label="AumVerse Launcher: double-tap to lock"
+            android:label="AumVex: double-tap to lock"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
@@ -93,7 +93,7 @@
             android:name=".NotificationDots"
             android:enabled="false"
             android:exported="true"
-            android:label="AumVerse Launcher notification dots"
+            android:label="AumVex notification dots"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />

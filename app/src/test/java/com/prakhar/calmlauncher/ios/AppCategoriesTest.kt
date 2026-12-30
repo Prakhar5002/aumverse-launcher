@@ -142,4 +142,33 @@ class AppCategoriesTest {
         assertEquals(listOf("a"), fixed[0].keys) // apps stay with their folder
         assertEquals(fixed, AppCategories.uniqueTitles(fixed, AppCategories.builtIn)) // stable: nothing to fix the next time
     }
+
+    @Test
+    fun hiddenBuiltInIsFoundByItsNameSoItCanComeBack() {
+        val shownAs = { t: String -> t }
+        // Entertainment isn't on screen (no such apps, or deleted): typing its name brings it back.
+        assertEquals("Entertainment", AppCategories.hiddenBuiltIn("entertainment ", listOf("Social", "Games"), shownAs))
+        assertEquals("Work", AppCategories.hiddenBuiltIn("WORK", emptyList(), shownAs))
+        // On screen already: that's a real clash, not a hidden folder.
+        assertEquals(null, AppCategories.hiddenBuiltIn("Entertainment", listOf("Entertainment"), shownAs))
+        // Not a built-in name at all.
+        assertEquals(null, AppCategories.hiddenBuiltIn("Movies", emptyList(), shownAs))
+    }
+
+    @Test
+    fun renamedHiddenBuiltInIsFoundByEitherName() {
+        val shownAs = { t: String -> if (t == "Entertainment") "Fun" else t }
+        assertEquals("Entertainment", AppCategories.hiddenBuiltIn("fun", emptyList(), shownAs))
+        assertEquals("Entertainment", AppCategories.hiddenBuiltIn("Entertainment", emptyList(), shownAs))
+    }
+
+    @Test
+    fun folderTurnedIntoBuiltInKeepsItsPlace() {
+        // Dragged before: the built-in takes the folder's slot and isn't listed twice.
+        assertEquals(listOf("Shop", "Entertainment", "Social"),
+            AppCategories.renamedInOrder(listOf("Shop", "Fun2", "Social", "Entertainment"), emptyList(), "Fun2", "Entertainment"))
+        // Never dragged: today's on-screen order is kept, with the folder's slot renamed.
+        assertEquals(listOf("Shop", "Entertainment", "Social"),
+            AppCategories.renamedInOrder(emptyList(), listOf("Shop", "Fun2", "Social"), "Fun2", "Entertainment"))
+    }
 }

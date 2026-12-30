@@ -274,7 +274,7 @@ class MainActivity : Activity(), Shell {
         searchFab = findViewById(R.id.searchFab)
         infoChips = findViewById(R.id.infoChips)
         searchFab.setOnClickListener { startSearch() }
-        secretHold(searchFab) { HiddenLock.unlock(this, prefs) { hiddenAppsSheet() } } // hold 3 s → PIN → hidden apps
+        secretHold(searchFab) { HiddenLock.unlock(this, prefs) { hiddenAppsSheet() } } // hold 1.5 s → PIN → hidden apps
         Motion.userEnabled = prefs.animations
         homeAlpha = findViewById(R.id.homeAlpha)
         // Auto clock colour follows wallpaper changes.
@@ -373,7 +373,7 @@ class MainActivity : Activity(), Shell {
         (window.decorView as ViewGroup).removeView(w.view)
         prefs.onboarded = true
         prefs.welcomePending = false
-        showTour(askHomeAfter = true) // a few tips for the chosen UI, then make AumVerse the home app
+        showTour(askHomeAfter = true) // a few tips for the chosen UI, then make AumVex the home app
     }
 
     private var tour: TourScreen? = null
@@ -631,6 +631,13 @@ class MainActivity : Activity(), Shell {
     private fun refresh() {
         apps = repo.load()
         appsDirty = false
+        // An app that changed its launcher activity keeps its place (folder, page, hidden, pinned…) instead of
+        // looking like an uninstall plus a brand-new app.
+        val present = apps.map { it.key }.toSet()
+        val saved = prefs.appKeys
+        val renamed = if (saved.isEmpty()) emptyMap() else KeyRename.plan(saved, present)
+        if (renamed.isNotEmpty()) { prefs.renameKeys(renamed); ui.onKeysRenamed() }
+        if (present != saved) prefs.appKeys = present
         val hidden = prefs.hidden
         adapter.setApps(apps.filter { it.key !in hidden })
         if (isMinimal) renderFavourites() else ui.onAppsChanged()
@@ -925,7 +932,7 @@ class MainActivity : Activity(), Shell {
         FLASH("flash", "Flashlight", R.drawable.ic_flashlight),
         DND("dnd", "Do Not Disturb", R.drawable.ic_dnd),
         FINDER("finder", "Finder (search the phone)", R.drawable.ic_search),
-        SEARCH("search", "AumVerse search (apps, contacts, web)", R.drawable.ic_search),
+        SEARCH("search", "AumVex search (apps, contacts, web)", R.drawable.ic_search),
         CAMERA("camera", "Camera", R.drawable.ic_camera),
         LOCK("lock", "Lock screen", R.drawable.ic_lock),
         ASSISTANT("assistant", "Google Assistant / Gemini", R.drawable.ic_mic),
@@ -1082,7 +1089,7 @@ class MainActivity : Activity(), Shell {
     private fun dndOn() = notificationManager.currentInterruptionFilter > android.app.NotificationManager.INTERRUPTION_FILTER_ALL
 
     private fun askDndAccess() {
-        toast("Allow Do Not Disturb access for AumVerse Launcher")
+        toast("Allow Do Not Disturb access for AumVex")
         safeStart(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
     }
 
@@ -1096,7 +1103,7 @@ class MainActivity : Activity(), Shell {
         refreshCornerState()
     }
 
-    // --- Finder: Samsung's on-device search; falls back to AumVerse search elsewhere ---
+    // --- Finder: Samsung's on-device search; falls back to AumVex search elsewhere ---
 
     private fun openFinder() {
         val samsung = Intent().setClassName("com.sec.android.app.launcher", "com.sec.android.app.launcher.search.SearchActivity")
@@ -1368,7 +1375,7 @@ class MainActivity : Activity(), Shell {
             .setTitle("Double-tap to lock")
             .setMessage(
                 "Android only lets launchers turn the screen off through an accessibility service.\n\n" +
-                    "Turn on \"AumVerse Launcher: double-tap to lock\" in Accessibility → Installed apps. It only locks the " +
+                    "Turn on \"AumVex: double-tap to lock\" in Accessibility → Installed apps. It only locks the " +
                     "screen and reads nothing on it.",
             )
             .setPositiveButton("Open settings") { _, _ -> safeStart(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
@@ -1415,7 +1422,7 @@ class MainActivity : Activity(), Shell {
         if (on && !getSystemService(android.app.NotificationManager::class.java).isNotificationListenerAccessGranted(dotsComponent)) {
             explainAccess(
                 "Allow notification access?",
-                "Notification dots only need to know which apps have notifications. AumVerse never reads what they say, and nothing leaves your phone.",
+                "Notification dots only need to know which apps have notifications. AumVex never reads what they say, and nothing leaves your phone.",
                 onAllow = {
                     try {
                         startActivity(
@@ -1585,7 +1592,7 @@ class MainActivity : Activity(), Shell {
         @Suppress("DEPRECATION")
         startActivityForResult(
             Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("application/json").putExtra(Intent.EXTRA_TITLE, "aumverse-launcher-backup.json"),
+                .setType("application/json").putExtra(Intent.EXTRA_TITLE, "aumvex-backup.json"),
             REQ_EXPORT,
         )
     }
@@ -1634,7 +1641,7 @@ class MainActivity : Activity(), Shell {
                     afterRestore()
                     toast("Settings restored")
                 } catch (e: Exception) {
-                    toast("That file isn't an AumVerse Launcher backup")
+                    toast("That file isn't an AumVex backup")
                 }
             }
         }
@@ -1721,6 +1728,7 @@ class MainActivity : Activity(), Shell {
             "Move up", "Move down", "Remove from home",
             if (isMindful) "Turn off pause before opening" else "Pause before opening",
             "App info",
+            "Uninstall",
         )
         menu(app.label, items) { which ->
             val favs = prefs.favourites.filter { byKey(it) != null }.toMutableList()
@@ -1730,6 +1738,7 @@ class MainActivity : Activity(), Shell {
                 2 -> setFavourites(favs - app.key)
                 3 -> prefs.mindful = if (isMindful) prefs.mindful - app.key else prefs.mindful + app.key
                 4 -> appInfo(app)
+                5 -> uninstall(app)
             }
         }
     }
@@ -2361,7 +2370,7 @@ class MainActivity : Activity(), Shell {
         SettingRow.Page("Privacy", "Hidden apps, dots, grayscale, lock", R.drawable.ic_lock) {
             listOf(
                 SettingRow.Section("Your data"),
-                SettingRow.Nav("What AumVerse uses", "No ads, no tracking, no accounts") { privacySheet() },
+                SettingRow.Nav("What AumVex uses", "No ads, no tracking, no accounts") { privacySheet() },
                 SettingRow.Section("Privacy & focus"),
                 // No count shown: nothing on screen should hint that apps are hidden.
                 SettingRow.Nav("Hidden apps", "Locked with your PIN") { HiddenLock.unlock(this, prefs) { hiddenAppsSheet() } },
@@ -2383,11 +2392,11 @@ class MainActivity : Activity(), Shell {
                 SettingRow.Action("Back up settings") { exportSettings() },
                 SettingRow.Action("Restore settings") { importSettings() },
                 SettingRow.Section("System"),
-                SettingRow.Nav("Default home app", if (isDefaultHome()) "AumVerse is your home app" else "Not set · tap to make AumVerse your home app") {
+                SettingRow.Nav("Default home app", if (isDefaultHome()) "AumVex is your home app" else "Not set · tap to make AumVex your home app") {
                     if (isDefaultHome()) safeStart(Intent(Settings.ACTION_HOME_SETTINGS)) else requestDefaultHome()
                 },
                 SettingRow.Action("Show the quick tour") { closeSettings(); showTour() },
-                SettingRow.Nav("About", "AumVerse Launcher ${try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "" }}") {},
+                SettingRow.Nav("About", "AumVex ${try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "" }}") {},
             )
         },
     )
@@ -2403,10 +2412,10 @@ class MainActivity : Activity(), Shell {
             .show()
     }
 
-    /** Settings → Privacy → What AumVerse uses: every permission, why, and what (if anything) goes online. */
+    /** Settings → Privacy → What AumVex uses: every permission, why, and what (if anything) goes online. */
     private fun privacySheet() {
         val text = """
-            AumVerse has no ads, no analytics, no accounts and no trackers. It doesn't collect or sell anything about you.
+            AumVex has no ads, no analytics, no accounts and no trackers. It doesn't collect or sell anything about you.
 
             Stays on your phone
             • Your apps list, layout, folders and settings
@@ -2421,7 +2430,7 @@ class MainActivity : Activity(), Shell {
             Backups are files you save yourself. Nothing is backed up to the cloud or copied to a new phone automatically.
         """.trimIndent()
         AlertDialog.Builder(this, DIALOG_THEME)
-            .setTitle("What AumVerse uses")
+            .setTitle("What AumVex uses")
             .setMessage(text)
             .setPositiveButton("OK", null)
             .show()
@@ -2919,7 +2928,7 @@ class MainActivity : Activity(), Shell {
 
     /**
      * Secret 3-second hold on [v]: a normal tap still does its usual job; moving (scrolling) cancels.
-     * Fires [onHold] with a small buzz once 3 s pass.
+     * Fires [onHold] with a small buzz once [HOLD_MS] pass.
      */
     private fun secretHold(v: View, onHold: () -> Unit) {
         val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
@@ -2927,7 +2936,7 @@ class MainActivity : Activity(), Shell {
         val fire = Runnable { fired = true; v.isPressed = false; v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); onHold() }
         v.setOnTouchListener { view, ev ->
             when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { downX = ev.x; downY = ev.y; fired = false; view.isPressed = true; view.postDelayed(fire, 3000) }
+                MotionEvent.ACTION_DOWN -> { downX = ev.x; downY = ev.y; fired = false; view.isPressed = true; view.postDelayed(fire, HOLD_MS) }
                 MotionEvent.ACTION_MOVE -> if (kotlin.math.abs(ev.x - downX) > slop || kotlin.math.abs(ev.y - downY) > slop) { view.removeCallbacks(fire); view.isPressed = false }
                 MotionEvent.ACTION_UP -> { view.removeCallbacks(fire); if (view.isPressed && !fired) view.performClick(); view.isPressed = false }
                 MotionEvent.ACTION_CANCEL -> { view.removeCallbacks(fire); view.isPressed = false }
@@ -2964,9 +2973,12 @@ class MainActivity : Activity(), Shell {
                 }, LinearLayout.LayoutParams(0, -2, 1f))
                 setOnClickListener { dialog.dismiss(); launch(a) }
                 setOnLongClickListener {
-                    menu(a.label, arrayOf("Unhide", "App info")) { w ->
-                        if (w == 0) { prefs.hidden = prefs.hidden - a.key; dialog.dismiss(); refresh(); toast("${a.label} is visible again") }
-                        else launcherApps.startAppDetailsActivity(a.component, a.user, null, null)
+                    menu(a.label, arrayOf("Unhide", "App info", "Uninstall")) { w ->
+                        when (w) {
+                            0 -> { prefs.hidden = prefs.hidden - a.key; dialog.dismiss(); refresh(); toast("${a.label} is visible again") }
+                            1 -> launcherApps.startAppDetailsActivity(a.component, a.user, null, null)
+                            2 -> { dialog.dismiss(); uninstall(a) }
+                        }
                     }
                     true
                 }
@@ -2995,7 +3007,7 @@ class MainActivity : Activity(), Shell {
     private fun appInfo(app: AppEntry) =
         launcherApps.startAppDetailsActivity(app.component, app.user, null, null)
 
-    private fun uninstall(app: AppEntry) {
+    override fun uninstall(app: AppEntry) {
         if (!app.isMainUser) { appInfo(app); return }
         safeStart(Intent(Intent.ACTION_DELETE, Uri.fromParts("package", app.component.packageName, null)))
     }
@@ -3129,7 +3141,7 @@ class MainActivity : Activity(), Shell {
                 apps.forEach { add(Row.App(it.first)) }
                 // After the apps, so "Go" still opens an app; only for clear launcher words.
                 val ql = raw.trim().lowercase()
-                if (ql.length >= 4 && listOf("launcher", "aumverse").any { it.startsWith(ql) || ql.contains(it) }) add(Row.LauncherSettings)
+                if (ql.length >= 4 && listOf("launcher", "aumvex", "aumverse").any { it.startsWith(ql) || ql.contains(it) }) add(Row.LauncherSettings)
                 addAll(SettingShortcuts.match(this@MainActivity, raw))
                 if (prefs.contactsInSearch) addAll(ContactSearch.find(this@MainActivity, raw))
                 if (raw.trim().length >= 2) add(Row.SettingsSearch(raw.trim()))
@@ -3182,7 +3194,7 @@ class MainActivity : Activity(), Shell {
                 is Row.Contact -> { tv.text = "Contact › ${row.name}"; tv.setTextColor(muted) }
                 is Row.Web -> { tv.text = "Search web for “${row.query}”"; tv.setTextColor(muted) }
                 is Row.SettingsSearch -> { tv.text = "Search in Settings for “${row.query}”"; tv.setTextColor(muted) }
-                is Row.LauncherSettings -> { tv.text = "AumVerse Launcher settings"; tv.setTextColor(getColor(R.color.text)) }
+                is Row.LauncherSettings -> { tv.text = "AumVex settings"; tv.setTextColor(getColor(R.color.text)) }
                 is Row.Header, is Row.GridRow, is Row.Recent -> {}
             }
             return tv

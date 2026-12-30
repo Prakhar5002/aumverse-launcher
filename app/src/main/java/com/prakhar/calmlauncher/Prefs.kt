@@ -114,6 +114,8 @@ class Prefs(context: Context) {
     var iosShowLabels by bool("ios_show_labels", true)
     var iosDock by bool("ios_dock", true)
     var iosAppLibrary by bool("ios_app_library", true)
+    /** App Library starts with a "Recents" tile: new installs, then recently and often opened apps. */
+    var iosLibRecents by bool("ios_lib_recents", true)
     /** iOS Today View (widgets page left of the first home page) and its items ("date", "battery", "w:<id>"). */
     var iosToday by bool("ios_today", true)
     /** iOS swipe down: true = notifications shade, false = search (Spotlight / App Library search). */
@@ -142,6 +144,22 @@ class Prefs(context: Context) {
     var iosLibDeleted by string("ios_lib_deleted")
     /** New names the user gave built-in App Library folders: JSON {built-in title: name}. */
     var iosLibNames by string("ios_lib_names")
+    /** Every launchable app key seen at the last app-list load; used to spot an app whose launcher activity changed. */
+    var appKeys: Set<String>
+        get() = safe(emptySet()) { sp.getStringSet("app_keys", emptySet()) }!!.toSet()
+        set(v) = sp.edit().putStringSet("app_keys", v).apply()
+
+    /** Rewrites every saved setting that mentions an app key in [map] (see [KeyRename]). */
+    fun renameKeys(map: Map<String, String>) {
+        if (map.isEmpty()) return
+        val ed = sp.edit()
+        for ((k, v) in sp.all) when (v) {
+            is String -> KeyRename.inText(v, map).let { if (it != v) ed.putString(k, it) }
+            is Set<*> -> { val s = v.map { it.toString() }.toSet(); KeyRename.inSet(s, map).let { if (it != s) ed.putStringSet(k, it) } }
+        }
+        ed.commit()
+    }
+
     /** App keys the iOS UI has already seen, so it can tell a fresh install from an app removed from home. */
     var iosKnown: Set<String>
         get() = safe(emptySet()) { sp.getStringSet("ios_known", emptySet()) }!!.toSet()
@@ -225,7 +243,7 @@ class Prefs(context: Context) {
     /** Throws on a file that isn't a Calm backup, so the caller can show an error. */
     fun import(text: String) {
         val o = JSONObject(text)
-        require(o.optString("app") == "calm-launcher") { "Not an AumVerse Launcher backup" }
+        require(o.optString("app") == "calm-launcher") { "Not an AumVex backup" }
         load(sp, o.getJSONObject("settings"), keep = PRIVATE_KEYS)
         o.optJSONObject("counts")?.let { load(counts, it, keep = emptySet()) }
         dropLegacy() // an old backup may bring retired settings back

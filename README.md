@@ -1,6 +1,6 @@
 <div align="center">
 
-# AumVerse Launcher
+# AumVex
 
 **A calm, fast Android home screen with two personalities: a distraction-free _Minimal_ UI and a faithful _iOS-style_ UI.**
 
@@ -44,7 +44,7 @@ Plus a StandBy-style Focus mode, One UI-style widgets, and private hidden apps, 
 
 ## Why
 
-Most launchers are either beautiful or calm. AumVerse tries to be both. Pick the look that suits you and switch any time from Settings. Your apps, hidden apps and preferences carry over between styles.
+Most launchers are either beautiful or calm. AumVex tries to be both. Pick the look that suits you and switch any time from Settings. Your apps, hidden apps and preferences carry over between styles.
 
 - **Minimal:** a text-first home that helps you open what you need and put the phone down.
 - **iOS:** pages, dock, folders, App Library, Today View and Spotlight, for anyone coming from an iPhone.
@@ -82,7 +82,7 @@ Most launchers are either beautiful or calm. AumVerse tries to be both. Pick the
 - Nothing on screen hints that hidden apps exist; they never show up in search, suggestions, pickers or backups
 - Growing lockout after wrong PINs, and backups never reveal or un-hide your hidden apps
 - No analytics, ads, accounts or trackers. The only network request is optional weather from [Open-Meteo](https://open-meteo.com) (no account, no API key), for the city you choose
-- Nothing is backed up to the cloud or copied to a new phone automatically; Settings → Privacy → *What AumVerse uses* explains every permission
+- Nothing is backed up to the cloud or copied to a new phone automatically; Settings → Privacy → *What AumVex uses* explains every permission
 - Full details: [Privacy Policy](PRIVACY.md)
 
 ### And more
@@ -98,7 +98,7 @@ cd aumverse-launcher
 ./gradlew installRelease      # phone connected via USB or Wi-Fi ADB
 ```
 
-Then open **AumVerse Launcher** and accept *"Set as default home app"*. To go back, choose your old launcher in **Settings → Apps → Default apps → Home app**.
+Then open **AumVex** and accept *"Set as default home app"*. To go back, choose your old launcher in **Settings → Apps → Default apps → Home app**.
 
 > The release build uses the debug signing key so it installs straight away. Use your own keystore for anything you distribute.
 

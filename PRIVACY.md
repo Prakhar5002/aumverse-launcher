@@ -1,8 +1,8 @@
-# AumVerse Launcher: Privacy Policy
+# AumVex: Privacy Policy
 
 _Last updated: 19 December 2026_
 
-AumVerse Launcher is a home-screen app. It has **no ads, no analytics, no accounts and no trackers**, and it contains no third-party code. We don't collect, store, sell or share any information about you. Everything the launcher knows stays on your phone.
+AumVex is a home-screen app. It has **no ads, no analytics, no accounts and no trackers**, and it contains no third-party code. We don't collect, store, sell or share any information about you. Everything the launcher knows stays on your phone.
 
 ## What stays on your phone
 

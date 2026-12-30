@@ -98,6 +98,25 @@ object AppCategories {
     }
 
     /**
+     * Saved folder order after folder [from] becomes [to] (renamed, or turned into a built-in): [to] takes
+     * [from]'s place. If nothing was dragged yet, [shown] (today's on-screen order) is saved so it can't jump.
+     */
+    fun renamedInOrder(saved: List<String>, shown: List<String>, from: String, to: String): List<String> {
+        val base = if (from in saved) saved else (shown + saved).distinct()
+        return base.filter { it != to }.map { if (it == from) to else it }
+    }
+
+    /**
+     * The built-in group [name] refers to (its own title or the name it's shown under, case-insensitive), if that
+     * group isn't on screen now ([visible] = titles shown) because it's empty or deleted. Lets "New folder" bring
+     * it back rather than refuse a name the user can't see anywhere.
+     */
+    fun hiddenBuiltIn(name: String, visible: Collection<String>, shownName: (String) -> String): String? {
+        val n = name.trim()
+        return builtIn.firstOrNull { t -> (t.equals(n, true) || shownName(t).equals(n, true)) && t !in visible }
+    }
+
+    /**
      * Gives each custom folder a name no other folder has (case-insensitive), adding " 2", " 3"… where a name is
      * [reserved] (a built-in folder's) or already used by an earlier custom folder. Unchanged list if all are unique.
      */

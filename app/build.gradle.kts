@@ -11,7 +11,7 @@ android {
         applicationId = "com.prakhar.calmlauncher"
         minSdk = 34          // personal build for the S25 Ultra (Android 15+)
         targetSdk = 36
-        versionCode = 7
+        versionCode = 9
         versionName = "1.2.2"
     }
 

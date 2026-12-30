@@ -38,8 +38,11 @@ object HiddenPin {
         if (s.length % 2 != 0) null else try { ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() } } catch (e: Exception) { null }
 }
 
+/** How long the secret hold lasts before the hidden-apps PIN is asked: longer than a normal long-press. */
+const val HOLD_MS = 1500L
+
 /**
- * The hidden-apps lock: a secret PIN (asked after holding "New Folder" for 3 s, or from Settings).
+ * The hidden-apps lock: a secret PIN (asked after holding "New Folder" for [HOLD_MS], or from Settings).
  * Setting or changing the PIN needs the phone's own fingerprint / face / screen lock first.
  */
 object HiddenLock {

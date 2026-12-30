@@ -331,8 +331,8 @@ class IosSearch(
         }
         section("Suggestions")
         val ql = query.lowercase()
-        if (ql.length >= 3 && listOf("launcher", "aumverse", "settings").any { it.startsWith(ql) || ql.startsWith(it) }) {
-            results.addView(resultRow(ctx.getDrawable(R.mipmap.ic_launcher), "AumVerse Launcher settings", arrow = false) { onClose(); shell.openSettings() })
+        if (ql.length >= 3 && listOf("launcher", "aumvex", "aumverse", "settings").any { it.startsWith(ql) || ql.startsWith(it) }) {
+            results.addView(resultRow(ctx.getDrawable(R.mipmap.ic_launcher), "AumVex settings", arrow = false) { onClose(); shell.openSettings() })
         }
         results.addView(resultRow(browserIcon(), query, arrow = true) { webSearch(query) })
         // "Search in Apps": only apps that are installed and can take the query.
